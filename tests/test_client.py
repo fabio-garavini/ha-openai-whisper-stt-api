@@ -78,7 +78,6 @@ async def slow_stream(
 pytestmark = pytest.mark.usefixtures("socket_enabled")
 
 
-
 # ---------------------------------------------------------------------------
 # pure helpers
 # ---------------------------------------------------------------------------
@@ -283,9 +282,12 @@ async def test_transcribe_json_string_response(
 async def test_transcribe_dict_without_text_fails(
     hass: Any,
     transcription_server_factory: Any,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A JSON dict without a text field fails."""
-    server = await transcription_server_factory([(200, {"raw": True})])
+    """An error-shaped 200 response logs its body, not an empty transcript."""
+    server = await transcription_server_factory(
+        [(200, {"error": {"message": "Invalid API key"}})]
+    )
     client = make_client(hass, openai_style(server.url), streaming=False)
     assert (
         await client.transcribe(
@@ -297,6 +299,9 @@ async def test_transcribe_dict_without_text_fails(
         )
         is None
     )
+    assert "Provider returned an invalid response" in caplog.text
+    assert "Invalid API key" in caplog.text
+    assert "empty transcription" not in caplog.text
 
 
 async def test_transcribe_error_status(

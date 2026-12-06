@@ -477,6 +477,7 @@ class WhisperTranscriptionClient:
         except ValueError:
             # Plain text response (e.g. whisper-asr-webservice /asr)
             result = body
+        transcription: str | None
         if isinstance(result, dict):
             if "text" in result:
                 # Transcription endpoint ({"text": "..."})
@@ -486,11 +487,14 @@ class WhisperTranscriptionClient:
                 try:
                     transcription = str(result["choices"][0]["message"]["content"])
                 except (KeyError, IndexError, TypeError):
-                    transcription = ""
+                    transcription = None
             else:
-                transcription = ""
+                transcription = None
         else:
             transcription = str(result).strip()
+        if transcription is None:
+            _LOGGER.error("Provider returned an invalid response: %s", body[:500])
+            return None
         if not transcription:
             _LOGGER.error("Provider returned an empty transcription")
             return None
