@@ -220,6 +220,33 @@ async def test_transcribe_buffered_success(
     assert int.from_bytes(audio[40:44], "little") == len(audio) - 44
 
 
+async def test_gpt_transcribe_language_field(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """GPT Transcribe uses its language-list field and parses the response."""
+    server = await transcription_server_factory(
+        [(200, {"text": TEST_TRANSCRIPTION, "languages": [{"code": "en"}]})]
+    )
+    client = make_client(
+        hass, custom_provider(server.url, "gpt-transcribe"), streaming=False
+    )
+    assert (
+        await client.transcribe(
+            language="en",
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    fields = server.requests[0]["fields"]
+    assert fields["model"] == "gpt-transcribe"
+    assert fields["languages[]"] == "en"
+    assert "language" not in fields
+
+
 async def test_transcribe_empty_audio_fails_without_request(
     hass: Any,
     transcription_server_factory: Any,

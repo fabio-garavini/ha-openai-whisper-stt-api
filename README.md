@@ -20,7 +20,8 @@ This HA custom integration lets you use any compatible OpenAI API (OpenAI, GroqC
 
 ### Models
 
-- `gpt-4o-mini-transcribe`, `gpt-4o-transcribe` - [Next generation](https://openai.com/index/introducing-our-next-generation-audio-models) OpenAI transcribe models
+- `gpt-transcribe` - [Recommended](https://developers.openai.com/api/docs/guides/speech-to-text) OpenAI transcription model
+- `gpt-4o-mini-transcribe`, `gpt-4o-transcribe` - Previous generation OpenAI transcription models
 - `whisper-1` - Despite the name this is the *whisper-large-v2* model
 
 ## GroqCloud

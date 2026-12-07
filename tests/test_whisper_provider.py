@@ -129,6 +129,7 @@ def test_openai_provider_models() -> None:
         "whisper-1",
         "gpt-4o-transcribe",
         "gpt-4o-mini-transcribe",
+        "gpt-transcribe",
     ]
     assert provider.default_model == "gpt-4o-mini-transcribe"
     assert provider.supports_streaming is True

@@ -136,6 +136,7 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
                 WhisperModel("whisper-1"),
                 WhisperModel("gpt-4o-transcribe"),
                 WhisperModel("gpt-4o-mini-transcribe"),
+                WhisperModel("gpt-transcribe"),
             ),
             default_model="gpt-4o-mini-transcribe",
         ),

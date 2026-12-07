@@ -428,7 +428,10 @@ class WhisperTranscriptionClient:
         """Return the text fields shared by both upload strategies."""
         fields = [("model", self._model_name)]
         if language:
-            fields.append(("language", language))
+            field = (
+                "languages[]" if self._model_name == "gpt-transcribe" else "language"
+            )
+            fields.append((field, language))
         if self._provider.supports_temperature:
             fields.append(("temperature", str(self._temperature)))
         if self._provider.supports_prompt and prompt:
