@@ -7,10 +7,8 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
 from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME, CONF_URL
 from homeassistant.data_entry_flow import FlowResultType
-
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.openai_whisper_cloud.config_flow import (
@@ -222,8 +220,9 @@ async def test_validate_custom_provider_versioned_base(
 ) -> None:
     """A versioned base URL falls back to the unversioned models path."""
     server = await transcription_server_factory([], models_responses=[(200, {})])
-    await validate_custom_provider(hass, f"{server.url}/v1", "key")
+    await validate_custom_provider(hass, f"{server.url}/v1?token=abc", "key")
     assert server.models_requests[0]["path"] == "/v1/models"
+    assert server.models_requests[0]["query"] == "token=abc"
 
 
 async def test_validate_custom_provider_invalid_key(
@@ -858,5 +857,5 @@ async def test_options_flow_model_no_longer_available(hass: Any) -> None:
     )
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    marker, validator = get_field(result, CONF_MODEL)
+    marker, _ = get_field(result, CONF_MODEL)
     assert marker.default() == get_provider("openai").default_model

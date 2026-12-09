@@ -49,7 +49,7 @@ Currently all GroqCloud Whisper models are free up to 28800 audio seconds per da
 
 Currently all Mistral AI models are free up to 1 billion token per month !
 
-- `voxtral-mini`
+- `voxtral-mini-latest`
 
 ## Cohere
 
@@ -107,6 +107,8 @@ Existing v1.x config entries are migrated automatically on restart. Migration de
 - The provider, model, temperature and prompt settings are preserved
 
 ## How to install ⚙️
+
+Home Assistant **2026.10.1 or newer** is required.
 
 Before configuring the integration you must first install the `custom_integration`. You can do it through HACS or manually
 
@@ -207,6 +209,10 @@ headers, retries, fallbacks) runs for real without touching the internet.
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.test.txt
+
+# check formatting and lint
+ruff format --check .
+ruff check .
 
 # run the test suite
 pytest

@@ -2,6 +2,10 @@
 __pycache__/
 *.py[cod]
 
+# Virtual environments
+.venv/
+venv/
+
 # Tool caches
 .ruff_cache/
 .pytest_cache/

@@ -21,15 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterable, AsyncIterator
 import json
 import logging
+import math
 import struct
 import uuid
+from collections.abc import AsyncIterable, AsyncIterator
 from typing import Any, Final
 
 import aiohttp
-
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -138,7 +138,7 @@ class WhisperTranscriptionClient:
         self._provider = provider
         self._session = async_get_clientsession(hass)
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        self._model_name = model_name
+        self._model = provider.get_model(model_name)
         self._temperature = temperature
         self._streaming = streaming
         # Runtime knowledge, learned from responses:
@@ -156,10 +156,16 @@ class WhisperTranscriptionClient:
     ) -> str | None:
         """Transcribe audio from a stream, returning the text or None."""
         try:
+            if self._provider.requires_language and not language:
+                _LOGGER.error(
+                    "%s requires a supported input language",
+                    self._provider.name,
+                )
+                return None
             if self._streaming_enabled():
                 chunks: list[bytes] = []
                 field_before = self._file_field
-                text = await self._transcribe_streamed(
+                text, streaming_rejected = await self._transcribe_streamed(
                     language=language,
                     prompt=prompt,
                     channels=channels,
@@ -178,12 +184,15 @@ class WhisperTranscriptionClient:
                     channels=channels,
                     sample_rate=sample_rate,
                 )
-                if text is not None and self._file_field == field_before:
-                    # The buffered upload worked where the streamed one did
-                    # not, so stop paying for a doomed attempt on every
-                    # request. When the streamed attempt taught us the right
-                    # multipart field name instead, give streaming another
-                    # chance with the corrected name.
+                if (
+                    text is not None
+                    and streaming_rejected
+                    and self._file_field == field_before
+                ):
+                    # Latch only after an HTTP rejection followed by a working
+                    # buffered request. A transient network failure says
+                    # nothing about the provider's streaming capability.
+                    # A learned multipart field also deserves another try.
                     self._disable_streaming()
                 return text
 
@@ -216,11 +225,13 @@ class WhisperTranscriptionClient:
         sample_rate: int,
         stream: AsyncIterable[bytes],
         chunks: list[bytes],
-    ) -> str | None:
-        """Upload the audio while it is still being captured.
+    ) -> tuple[str | None, bool]:
+        """Upload audio during capture and report whether streaming was rejected.
 
         The captured audio is teed into ``chunks`` so that a failed streamed
-        attempt can be retried buffered without losing any samples.
+        attempt can be retried buffered without losing any samples. The second
+        return value distinguishes an HTTP rejection from a network or response
+        parsing failure; only the former should disable future streamed uploads.
         """
         boundary = uuid.uuid4().hex
         headers = {
@@ -261,13 +272,17 @@ class WhisperTranscriptionClient:
                 # error is raised by aiohttp wrapped in a ClientError.
                 raise AudioTooLargeError from err
             _LOGGER.debug("Streamed upload failed: %s", err)
-            return None
+            return None, False
 
         if too_large:  # pragma: no cover - aiohttp always propagates the
             # generator exception before a response can be returned
             raise AudioTooLargeError
         if response.status != 200:
-            error_body = await response.text(errors="replace")
+            try:
+                error_body = await response.text(errors="replace")
+            except (TimeoutError, aiohttp.ClientError) as err:
+                _LOGGER.debug("Failed to read the streamed error response: %s", err)
+                return None, False
             _LOGGER.debug(
                 "Streamed upload rejected with status %d: %s",
                 response.status,
@@ -277,14 +292,14 @@ class WhisperTranscriptionClient:
                 missing := missing_multipart_field(error_body)
             ):
                 self._learn_file_field(missing)
-            return None
+            return None, True
         try:
-            return await self._parse_response(response)
+            return await self._parse_response(response), False
         except (TimeoutError, aiohttp.ClientError) as err:
             # The connection died while reading the response; fall back to
             # a buffered retry.
             _LOGGER.debug("Failed to read the streamed response: %s", err)
-            return None
+            return None, False
 
     async def _transcribe_buffered(
         self,
@@ -355,6 +370,8 @@ class WhisperTranscriptionClient:
                     continue
             if response.status in RETRYABLE_STATUSES:
                 delay = self._retry_delay(response)
+                # Do not hold an unread connection while waiting to retry.
+                response.release()
                 _LOGGER.info(
                     "Transcription endpoint returned %d, retrying in %.1fs",
                     response.status,
@@ -386,7 +403,7 @@ class WhisperTranscriptionClient:
     ) -> dict[str, Any]:
         """Build a chat completions request for providers like Xiaomi MiMo."""
         payload: dict[str, Any] = {
-            "model": self._model_name,
+            "model": self._model.name,
             "messages": [
                 {
                     "role": "user",
@@ -426,12 +443,9 @@ class WhisperTranscriptionClient:
 
     def _form_fields(self, language: str | None, prompt: str) -> list[tuple[str, str]]:
         """Return the text fields shared by both upload strategies."""
-        fields = [("model", self._model_name)]
+        fields = [("model", self._model.name)]
         if language:
-            field = (
-                "languages[]" if self._model_name == "gpt-transcribe" else "language"
-            )
-            fields.append((field, language))
+            fields.append((self._model.language_parameter.value, language))
         if self._provider.supports_temperature:
             fields.append(("temperature", str(self._temperature)))
         if self._provider.supports_prompt and prompt:
@@ -480,24 +494,27 @@ class WhisperTranscriptionClient:
         except ValueError:
             # Plain text response (e.g. whisper-asr-webservice /asr)
             result = body
-        transcription: str | None
+        transcription: Any
         if isinstance(result, dict):
             if "text" in result:
                 # Transcription endpoint ({"text": "..."})
-                transcription = str(result["text"])
+                transcription = result["text"]
             elif "choices" in result:
                 # Chat completions endpoint (e.g. Xiaomi MiMo ASR)
                 try:
-                    transcription = str(result["choices"][0]["message"]["content"])
+                    transcription = result["choices"][0]["message"]["content"]
                 except (KeyError, IndexError, TypeError):
                     transcription = None
             else:
                 transcription = None
         else:
-            transcription = str(result).strip()
-        if transcription is None:
+            # A JSON string is valid, but arrays, objects handled above, and
+            # scalar JSON values are not transcription responses.
+            transcription = result if isinstance(result, str) else None
+        if not isinstance(transcription, str):
             _LOGGER.error("Provider returned an invalid response: %s", body[:500])
             return None
+        transcription = transcription.strip()
         if not transcription:
             _LOGGER.error("Provider returned an empty transcription")
             return None
@@ -540,5 +557,7 @@ class WhisperTranscriptionClient:
         try:
             delay = float(response.headers.get("Retry-After", RETRY_DELAY))
         except ValueError:
+            delay = RETRY_DELAY
+        if not math.isfinite(delay):
             delay = RETRY_DELAY
         return min(max(delay, 0.0), RETRY_DELAY_MAX)

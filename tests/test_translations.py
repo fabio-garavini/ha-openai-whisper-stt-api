@@ -88,7 +88,7 @@ def test_all_translations_parse_as_icu() -> None:
     checked = 0
     for file_path in TRANSLATION_FILES:
         strings = json.loads(file_path.read_text(encoding="utf-8"))
-        for key, value in walk_strings(strings):
+        for _, value in walk_strings(strings):
             assert_icu_parseable(value)
             checked += 1
     assert checked > 200

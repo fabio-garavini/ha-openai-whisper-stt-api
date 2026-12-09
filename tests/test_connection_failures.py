@@ -75,6 +75,38 @@ async def test_streamed_request_reset_mid_upload(
     assert len(server.requests) == 2
     assert server.requests[0]["reset"] is True
     assert server.requests[1].get("file_field") == "file"
+    # A transient connection reset must not disable streaming permanently.
+    assert client._streaming_supported is None
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    assert server.requests[2]["chunked"] is True
+
+
+async def test_streamed_error_response_cut_mid_body(
+    hass: Any, transcription_server_factory: Any
+) -> None:
+    """A broken streamed error response still falls back without latching."""
+    server = await transcription_server_factory([("abort_error", None), (200, None)])
+    client = await make_client(hass, server.url, streaming=True)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    assert client._streaming_supported is None
 
 
 async def test_streamed_response_cut_mid_body(

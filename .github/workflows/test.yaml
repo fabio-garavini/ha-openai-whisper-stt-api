@@ -24,6 +24,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.test.txt
 
+      - name: Check formatting and lint
+        run: |
+          ruff format --check .
+          ruff check .
+
       - name: Run the test suite with coverage
         run: |
           pytest --cov --cov-report=term-missing

@@ -3,15 +3,18 @@
 from homeassistant.const import CONF_API_KEY
 
 from custom_components.openai_whisper_cloud.const import (
-    DEFAULT_STREAMING,
     MAX_AUDIO_SIZE_BYTES,
     MIMO_MAX_AUDIO_BYTES,
+    MIMO_MAX_ENCODED_AUDIO_BYTES,
+    WAV_HEADER_SIZE_BYTES,
 )
 from custom_components.openai_whisper_cloud.whisper_provider import (
-    ApiStyle,
+    COHERE_ASR_LANGUAGES,
     LEGACY_SOURCE_KEYS,
     MIMO_ASR_LANGUAGES,
     PROVIDERS,
+    ApiStyle,
+    LanguageParameter,
     WhisperProvider,
     custom_provider,
     get_provider,
@@ -49,6 +52,16 @@ def test_resolve_transcription_url_strips_whitespace_and_slashes() -> None:
     assert (
         resolve_transcription_url("  https://host/v1/  ")
         == "https://host/v1/audio/transcriptions"
+    )
+
+
+def test_resolve_transcription_url_preserves_query() -> None:
+    """Appending endpoint paths does not corrupt query parameters."""
+    assert resolve_transcription_url("https://host?token=abc") == (
+        "https://host/v1/audio/transcriptions?token=abc"
+    )
+    assert resolve_transcription_url(" https://host/v1/?token=abc ") == (
+        "https://host/v1/audio/transcriptions?token=abc"
     )
 
 
@@ -132,18 +145,45 @@ def test_openai_provider_models() -> None:
         "gpt-transcribe",
     ]
     assert provider.default_model == "gpt-4o-mini-transcribe"
+    gpt_transcribe = provider.get_model("gpt-transcribe")
+    assert gpt_transcribe.language_parameter is LanguageParameter.LANGUAGE_LIST
+    assert gpt_transcribe.supports_regional_language_codes is True
+    assert all(
+        model.language_parameter is LanguageParameter.SINGLE_LANGUAGE
+        and not model.supports_regional_language_codes
+        for model in provider.models
+        if model.name != "gpt-transcribe"
+    )
     assert provider.supports_streaming is True
     assert provider.max_audio_bytes == MAX_AUDIO_SIZE_BYTES
 
 
 def test_cohere_provider_capabilities() -> None:
-    """Cohere uses the v2 API and supports none of the extra options."""
+    """Cohere uses the v2 API and declares its required language contract."""
     provider = get_provider("cohere")
     assert provider.transcription_path == "/v2/audio/transcriptions"
     assert provider.supports_temperature is False
     assert provider.supports_prompt is False
     assert provider.supports_response_format is False
     assert provider.supports_streaming is False
+    assert provider.requires_language is True
+    assert provider.models[0].languages == COHERE_ASR_LANGUAGES
+    assert set(provider.models[0].languages) == {
+        "en",
+        "de",
+        "fr",
+        "it",
+        "es",
+        "pt",
+        "el",
+        "nl",
+        "pl",
+        "vi",
+        "zh",
+        "ar",
+        "ja",
+        "ko",
+    }
 
 
 def test_mimo_provider_capabilities() -> None:
@@ -161,9 +201,18 @@ def test_mimo_provider_capabilities() -> None:
     assert provider.supports_prompt is False
     assert provider.supports_response_format is False
     assert provider.supports_streaming is False
-    # 10 MB encoded == 7.5 MB of raw audio
+    # The raw PCM cap leaves room for the WAV header in the encoded limit.
     assert provider.max_audio_bytes == MIMO_MAX_AUDIO_BYTES
     assert provider.max_audio_bytes < MAX_AUDIO_SIZE_BYTES
+
+
+def test_mimo_size_cap_includes_wav_header_and_base64_padding() -> None:
+    """The largest accepted PCM stream fits exactly in MiMo's encoded cap."""
+    wav_size = MIMO_MAX_AUDIO_BYTES + WAV_HEADER_SIZE_BYTES
+    encoded_size = 4 * ((wav_size + 2) // 3)
+    assert encoded_size == MIMO_MAX_ENCODED_AUDIO_BYTES
+    next_wav_size = wav_size + 1
+    assert 4 * ((next_wav_size + 2) // 3) > MIMO_MAX_ENCODED_AUDIO_BYTES
 
 
 def test_api_style_values() -> None:

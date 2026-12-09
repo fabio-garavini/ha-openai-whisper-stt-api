@@ -19,9 +19,11 @@ from custom_components.openai_whisper_cloud.client import (
 from custom_components.openai_whisper_cloud.const import MAX_AUDIO_SIZE_BYTES
 from custom_components.openai_whisper_cloud.whisper_provider import (
     ApiStyle,
+    LanguageParameter,
     WhisperModel,
     WhisperProvider,
     custom_provider,
+    get_provider,
 )
 
 from .conftest import TEST_TRANSCRIPTION
@@ -182,6 +184,11 @@ def test_retry_delay_parsing() -> None:
     assert WhisperTranscriptionClient._retry_delay(response) == 0.0
     response.headers = {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
     assert WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY
+    for value in ("nan", "inf", "-inf"):
+        response.headers = {"Retry-After": value}
+        assert (
+            WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY
+        )
     response.headers = {}
     assert WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY
 
@@ -244,6 +251,41 @@ async def test_gpt_transcribe_language_field(
     fields = server.requests[0]["fields"]
     assert fields["model"] == "gpt-transcribe"
     assert fields["languages[]"] == "en"
+    assert "language" not in fields
+
+
+async def test_language_list_capability_works_for_future_models(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """Any model can opt into language lists without a model-name check."""
+    server = await transcription_server_factory([(200, None)])
+    provider = WhisperProvider(
+        key="future",
+        name="Future",
+        base_url=server.url,
+        models=(
+            WhisperModel(
+                "future-model",
+                language_parameter=LanguageParameter.LANGUAGE_LIST,
+            ),
+        ),
+        default_model="future-model",
+        supports_streaming=False,
+    )
+    client = make_client(hass, provider, streaming=False)
+    assert (
+        await client.transcribe(
+            language="zh-cn",
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    fields = server.requests[0]["fields"]
+    assert fields["languages[]"] == "zh-cn"
     assert "language" not in fields
 
 
@@ -331,6 +373,36 @@ async def test_transcribe_dict_without_text_fails(
     assert "empty transcription" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"text": None},
+        {"text": {"unexpected": "object"}},
+        {"text": "   "},
+        [],
+        "null",
+    ],
+)
+async def test_transcribe_invalid_or_blank_text_values(
+    hass: Any,
+    transcription_server_factory: Any,
+    payload: Any,
+) -> None:
+    """Null, structured, and whitespace-only text is not a transcription."""
+    server = await transcription_server_factory([(200, payload)])
+    client = make_client(hass, openai_style(server.url), streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        is None
+    )
+
+
 async def test_transcribe_error_status(
     hass: Any,
     transcription_server_factory: Any,
@@ -399,6 +471,26 @@ async def test_transcribe_too_large_buffered(
     )
     assert "exceeds the maximum allowed size" in caplog.text
     assert server.requests == []
+
+
+async def test_retry_releases_response_before_next_request(hass: Any) -> None:
+    """A retryable response does not hold its connection during the delay."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=False)
+    first = MagicMock(status=500, headers={})
+    second = MagicMock(status=200)
+    client._session.post = AsyncMock(side_effect=[first, second])
+    with (
+        patch.object(client, "_prepare_request", new=AsyncMock(return_value={})),
+        patch(
+            "custom_components.openai_whisper_cloud.client.asyncio.sleep",
+            new=AsyncMock(),
+        ),
+    ):
+        response = await client._post_with_retries(b"wav", language=None, prompt="")
+    assert response is second
+    first.release.assert_called_once_with()
 
 
 async def test_transcriptio_retry_on_transient_error(
@@ -538,6 +630,29 @@ async def test_capability_flags_shape_form(
     req = server.requests[0]
     assert req["chunked"] is False
     assert req["fields"] == {"model": "m", "language": "zh-hans"}
+
+
+async def test_required_language_missing_fails_without_request(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """Providers without auto-detection never receive a language-less request."""
+    import dataclasses
+
+    server = await transcription_server_factory([(200, None)])
+    provider = dataclasses.replace(get_provider("cohere"), base_url=server.url)
+    client = make_client(hass, provider, streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        is None
+    )
+    assert server.requests == []
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1005,17 @@ async def test_chat_completions_bad_response_shape(
         is None
     )
     server.responses = [(200, {"choices": [{"message": {}}]})]
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        is None
+    )
+    server.responses = [(200, {"choices": [{"message": {"content": None}}]})]
     assert (
         await client.transcribe(
             language=None,

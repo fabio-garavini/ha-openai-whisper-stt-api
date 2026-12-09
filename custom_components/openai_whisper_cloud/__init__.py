@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -19,7 +20,6 @@ from .const import (
     DEFAULT_NAME,
     DEFAULT_PROMPT,
     DEFAULT_TEMPERATURE,
-    DOMAIN,
 )
 from .whisper_provider import LEGACY_SOURCE_KEYS, PROVIDERS
 
@@ -85,7 +85,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         return False
 
-    data, options = _migrate_legacy_data(dict(entry.data), dict(entry.options))
+    data, options = _migrate_legacy_data(entry.data, entry.options)
 
     hass.config_entries.async_update_entry(
         entry,
@@ -99,7 +99,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 def _migrate_legacy_data(
-    data: dict[str, Any], options: dict[str, Any]
+    data: Mapping[str, Any], options: Mapping[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Convert legacy entry data/options to the v2 format."""
     data = dict(data)
@@ -115,9 +115,12 @@ def _migrate_legacy_data(
     else:
         source = data.pop("source", 0)
         try:
-            provider = PROVIDERS[LEGACY_SOURCE_KEYS[int(source)]]
-        except (IndexError, ValueError, KeyError):
-            provider = PROVIDERS["openai"]
+            source_index = int(source)
+        except (TypeError, ValueError, OverflowError):
+            source_index = 0
+        if not 0 <= source_index < len(LEGACY_SOURCE_KEYS):
+            source_index = 0
+        provider = PROVIDERS[LEGACY_SOURCE_KEYS[source_index]]
         provider_key = provider.key
 
         # Pre-1.1 entries kept temperature/prompt (and no model) in data.

@@ -6,14 +6,12 @@ import asyncio
 from typing import Any
 
 import pytest
-
 from homeassistant.components.homeassistant.exposed_entities import (
     async_expose_entity,
 )
 from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
-
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.openai_whisper_cloud.const import (
@@ -29,7 +27,6 @@ from custom_components.openai_whisper_cloud.stt import (
     ASSIST_ENTITY_NAMES,
     OpenAIWhisperEntity,
     assist_prompt_variables,
-    resolve_language,
     resolve_prompt,
 )
 from custom_components.openai_whisper_cloud.whisper_provider import get_provider
@@ -78,33 +75,51 @@ async def fast_stream(chunks: int = 3) -> Any:
 
 def test_resolve_language_passthrough() -> None:
     """Supported languages pass through unchanged."""
-    supported = get_provider("openai").models[0].languages
-    assert resolve_language("en", supported) == "en"
-    assert resolve_language("EN", supported) == "en"
+    model = get_provider("openai").models[0]
+    assert model.resolve_language("en") == "en"
+    assert model.resolve_language("EN") == "en"
 
 
 def test_resolve_language_regional_folds_to_base() -> None:
     """Regional variants fold onto the supported base language."""
-    supported = get_provider("openai").models[0].languages
-    assert resolve_language("pt-BR", supported) == "pt"
-    assert resolve_language("en-GB", supported) == "en"
+    model = get_provider("openai").models[0]
+    assert model.resolve_language("pt-BR") == "pt"
+    assert model.resolve_language("en-GB") == "en"
 
 
 def test_resolve_language_unsupported_omitted() -> None:
     """Unsupported languages map to None (provider auto-detection)."""
-    supported = get_provider("openai").models[0].languages
-    assert resolve_language(None, supported) is None
-    assert resolve_language("", supported) is None
-    assert resolve_language("xx-YY", supported) is None
+    model = get_provider("openai").models[0]
+    assert model.resolve_language(None) is None
+    assert model.resolve_language("") is None
+    assert model.resolve_language("xx-YY") is None
 
 
 def test_resolve_language_mimo_chinese_variants() -> None:
-    """MiMo declares Chinese variants for the pipeline metadata check."""
-    supported = get_provider("xiaomimimo").models[0].languages
-    assert resolve_language("zh-hans", supported) == "zh-hans"
-    assert resolve_language("zh-cn", supported) == "zh-cn"
-    # unknown variants fold to zh when listed, or are dropped otherwise
-    assert resolve_language("zh-SG", supported) == "zh"
+    """MiMo declares Chinese variants but its API receives the base code."""
+    from custom_components.openai_whisper_cloud.whisper_provider import WhisperModel
+
+    model = get_provider("xiaomimimo").models[0]
+    assert model.resolve_language("zh-hans") == "zh"
+    assert model.resolve_language("zh-cn") == "zh"
+    assert model.resolve_language("zh-SG") == "zh"
+    variant_only_model = WhisperModel("variant", languages=["zh-hans"])
+    assert variant_only_model.resolve_language("zh-hans") == "zh-hans"
+
+
+def test_resolve_language_chinese_variant_policy() -> None:
+    """Only models with regional language support preserve Chinese locales."""
+    legacy_model = get_provider("openai").models[0]
+    assert legacy_model.resolve_language("zh-CN") == "zh"
+    assert legacy_model.resolve_language("zh-TW") == "zh"
+    assert legacy_model.resolve_language("zh-HK") == "zh"
+
+    gpt_transcribe = get_provider("openai").get_model("gpt-transcribe")
+    assert gpt_transcribe.resolve_language("zh-CN") == "zh-cn"
+
+    cohere = get_provider("cohere").models[0]
+    assert cohere.resolve_language("zh-CN") == "zh"
+    assert cohere.resolve_language("sv") is None
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +160,9 @@ async def setup_assist_exposure(hass: Any) -> tuple[str, str]:
     registry = er.async_get(hass)
 
     light = registry.async_get_or_create("light", "test", "living-room")
-    registry.async_update_entity(light.entity_id, aliases=["Lounge Lamp"])
+    registry.async_update_entity(
+        light.entity_id, aliases=["Lounge Lamp", "living room light"]
+    )
     hass.states.async_set(light.entity_id, "on", {"friendly_name": "Living Room Light"})
     async_expose_entity(hass, "conversation", light.entity_id, True)
 
@@ -153,6 +170,14 @@ async def setup_assist_exposure(hass: Any) -> tuple[str, str]:
     hass.states.async_set(sensor.entity_id, "42", {"friendly_name": "Secret Sensor"})
     async_expose_entity(hass, "conversation", sensor.entity_id, False)
     return light.entity_id, sensor.entity_id
+
+
+async def test_assist_prompt_variables_before_homeassistant_setup(hass: Any) -> None:
+    """Prompt helpers are safe before exposure tracking is initialized."""
+    assert assist_prompt_variables(hass) == {
+        ASSIST_ENTITY_NAMES: "",
+        ASSIST_ENTITIES: [],
+    }
 
 
 async def test_assist_prompt_variables(hass: Any) -> None:
@@ -196,7 +221,12 @@ async def test_resolve_prompt_assist_variables(hass: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def entity(hass: Any, url: str | None = None, **kwargs: Any) -> OpenAIWhisperEntity:
+def entity(
+    hass: Any,
+    url: str | None = None,
+    provider: Any | None = None,
+    **kwargs: Any,
+) -> OpenAIWhisperEntity:
     """Build a transcription entity (local server URL, or OpenAI by default)."""
     defaults: dict[str, Any] = {
         "api_key": "k",
@@ -208,14 +238,15 @@ def entity(hass: Any, url: str | None = None, **kwargs: Any) -> OpenAIWhisperEnt
         "unique_id": "test-uid",
     }
     defaults.update(kwargs)
-    if url:
-        from custom_components.openai_whisper_cloud.whisper_provider import (
-            custom_provider,
-        )
+    if provider is None:
+        if url:
+            from custom_components.openai_whisper_cloud.whisper_provider import (
+                custom_provider,
+            )
 
-        provider = custom_provider(url, "whisper-1")
-    else:
-        provider = get_provider("openai")
+            provider = custom_provider(url, defaults["model_name"] or "whisper-1")
+        else:
+            provider = get_provider("openai")
     entity = OpenAIWhisperEntity(provider, **defaults)
     entity.hass = hass
     return entity
@@ -235,12 +266,7 @@ async def test_entity_supported_properties(hass: Any) -> None:
 
     assert test_entity.supported_formats == [AudioFormats.WAV]
     assert test_entity.supported_codecs == [AudioCodecs.PCM]
-    assert test_entity.supported_bit_rates == [
-        AudioBitRates.BITRATE_8,
-        AudioBitRates.BITRATE_16,
-        AudioBitRates.BITRATE_24,
-        AudioBitRates.BITRATE_32,
-    ]
+    assert test_entity.supported_bit_rates == [AudioBitRates.BITRATE_16]
     assert test_entity.supported_sample_rates == [
         AudioSampleRates.SAMPLERATE_8000,
         AudioSampleRates.SAMPLERATE_16000,
@@ -251,6 +277,12 @@ async def test_entity_supported_properties(hass: Any) -> None:
         AudioChannels.CHANNEL_MONO,
         AudioChannels.CHANNEL_STEREO,
     ]
+    from dataclasses import replace
+
+    assert test_entity.check_metadata(make_metadata())
+    assert not test_entity.check_metadata(
+        replace(make_metadata(), bit_rate=AudioBitRates.BITRATE_24)
+    )
 
 
 async def test_entity_attributes(hass: Any) -> None:
@@ -293,6 +325,73 @@ async def test_entity_transcribes(
     assert result.text == TEST_TRANSCRIPTION
     # the prompt template was rendered and sent with the request
     assert server.requests[0]["fields"]["prompt"] == "kitchen, garage"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "field", "expected_language"),
+    [
+        ("whisper-1", "language", "zh"),
+        ("gpt-transcribe", "languages[]", "zh-cn"),
+    ],
+)
+async def test_entity_normalizes_language_for_model(
+    hass: Any,
+    transcription_server_factory: Any,
+    model_name: str,
+    field: str,
+    expected_language: str,
+) -> None:
+    """The entity preserves regional hints only for models that accept them."""
+    server = await transcription_server_factory([(200, None)])
+    test_entity = entity(
+        hass,
+        url=server.url,
+        model_name=model_name,
+        streaming=False,
+    )
+    result = await test_entity.async_process_audio_stream(
+        make_metadata(language="zh-CN"), fast_stream()
+    )
+    assert result.text == TEST_TRANSCRIPTION
+    assert server.requests[0]["fields"][field] == expected_language
+
+
+async def test_future_model_preserves_regional_language_by_capability(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """A future model inherits both language-list behaviors from its metadata."""
+    from custom_components.openai_whisper_cloud.whisper_provider import (
+        LanguageParameter,
+        WhisperModel,
+        WhisperProvider,
+    )
+
+    server = await transcription_server_factory([(200, None)])
+    provider = WhisperProvider(
+        key="future",
+        name="Future",
+        base_url=server.url,
+        models=(
+            WhisperModel(
+                "future-model",
+                language_parameter=LanguageParameter.LANGUAGE_LIST,
+                supports_regional_language_codes=True,
+            ),
+        ),
+        default_model="future-model",
+    )
+    test_entity = entity(
+        hass,
+        provider=provider,
+        model_name="future-model",
+        streaming=False,
+    )
+    result = await test_entity.async_process_audio_stream(
+        make_metadata(language="zh-CN"), fast_stream()
+    )
+    assert result.text == TEST_TRANSCRIPTION
+    assert server.requests[0]["fields"]["languages[]"] == "zh-cn"
 
 
 async def test_entity_sends_assist_prompt(
@@ -428,8 +527,7 @@ async def test_registered_entity_writes_state(
     transcription_server_factory: Any,
 ) -> None:
     """An entity registered with the stt component updates its state."""
-    from homeassistant.components.stt import DATA_COMPONENT
-    from homeassistant.components.stt import SpeechResultState
+    from homeassistant.components.stt import DATA_COMPONENT, SpeechResultState
 
     server = await transcription_server_factory([(200, None)])
     server.delay = 0.3

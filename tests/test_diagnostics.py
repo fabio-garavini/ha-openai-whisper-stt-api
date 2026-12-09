@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
 from custom_components.openai_whisper_cloud.const import (
     CONF_BASE_URL,
     CONF_PROVIDER_TYPE,
@@ -12,10 +15,6 @@ from custom_components.openai_whisper_cloud.const import (
 from custom_components.openai_whisper_cloud.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-
-from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME
-
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 
 async def test_diagnostics_redacts_api_key(hass: Any) -> None:

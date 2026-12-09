@@ -105,10 +105,11 @@ class FakeTranscriptionServer:
             await asyncio.sleep(self.delay)
         self.requests.append(record)
         status, payload = self._script(record)
-        if status == "abort":
-            # respond 200 with a body that is cut off mid-stream
+        if status in ("abort", "abort_error"):
+            # Respond with a body that is cut off mid-stream.
             response = web.StreamResponse(
-                status=200, headers={"Content-Length": "1000"}
+                status=400 if status == "abort_error" else 200,
+                headers={"Content-Length": "1000"},
             )
             await response.prepare(request)
             await response.write(b'{"text": "trunca')
@@ -140,10 +141,7 @@ class FakeTranscriptionServer:
         return web.Response(status=status, text=str(payload or "boom"))
 
     async def _transcriptions(self, request: web.Request) -> web.Response:
-        if (script := self.responses[0] if len(self.responses) > 1 else None) == (
-            "reset",
-            None,
-        ):
+        if self.responses and self.responses[0] == ("reset", None):
             # kill the connection in the middle of the client's upload
             self.responses.pop(0)
             self.requests.append({"reset": True, "time": time.monotonic()})
@@ -154,7 +152,6 @@ class FakeTranscriptionServer:
 
     async def _chat_completions(self, request: web.Request) -> web.Response:
         import base64
-        import json
 
         body = await request.json()
         content_part = body["messages"][0]["content"][0]
@@ -176,6 +173,7 @@ class FakeTranscriptionServer:
         self.models_requests.append(
             {
                 "path": request.path,
+                "query": request.query_string,
                 "auth": request.headers.get("Authorization"),
             }
         )

@@ -37,6 +37,7 @@ from .const import (
     CONF_PROVIDER_TYPE,
     CONF_STREAMING,
     CONF_TEMPERATURE,
+    DEFAULT_CUSTOM_MODEL,
     DEFAULT_PROMPT,
     DEFAULT_STREAMING,
     DEFAULT_TEMPERATURE,
@@ -57,29 +58,6 @@ ASSIST_ASSISTANT: Final = "conversation"
 # Template variables made available to prompt templates.
 ASSIST_ENTITY_NAMES: Final = "assist_entity_names"
 ASSIST_ENTITIES: Final = "assist_entities"
-
-
-def resolve_language(language: str | None, supported: list[str]) -> str | None:
-    """Map a requested language onto one supported by the model.
-
-    Regional variants (e.g. ``pt-br``) are folded onto their base language
-    (``pt``) when the base language is supported. This is needed because
-    Whisper-style APIs only accept base language codes, while Home Assistant
-    may request regional variants for its intent system.
-
-    A language the model does not support at all maps to ``None`` so the
-    provider auto-detects the spoken language instead of failing the
-    request with an unsupported language code.
-    """
-    if not language:
-        return None
-    lang = language.lower()
-    if lang in supported:
-        return lang
-    base = lang.split("-")[0]
-    if base in supported:
-        return base
-    return None
 
 
 @callback
@@ -103,9 +81,6 @@ def assist_prompt_variables(hass: HomeAssistant) -> dict[str, Any]:
         return {ASSIST_ENTITY_NAMES: "", ASSIST_ENTITIES: []}
 
     entity_registry = er.async_get(hass)
-    # Resolves the computed device+entity name on current Home Assistant
-    # versions. Older versions only have the plain string aliases.
-    get_entity_aliases = getattr(intent, "async_get_entity_aliases", None)
     entities: list[dict[str, Any]] = []
     prompt_names: list[str] = []
     seen_prompt_names: set[str] = set()
@@ -117,18 +92,9 @@ def assist_prompt_variables(hass: HomeAssistant) -> dict[str, Any]:
         entity_entry = entity_registry.async_get(state.entity_id)
         names: list[str] = []
         seen_entity_names: set[str] = set()
-        # Include the state name as well as the registry aliases: aliases
-        # contain the computed device+entity name on current Home Assistant
-        # versions, while the state name covers older entries and custom
-        # names.
-        if get_entity_aliases is not None:
-            aliases = get_entity_aliases(hass, entity_entry, state=state)
-        elif entity_entry is not None:
-            aliases = [
-                alias for alias in entity_entry.aliases if isinstance(alias, str)
-            ]
-        else:
-            aliases = []
+        # Include the state name, registry aliases, and computed device+entity
+        # names, then de-duplicate them case-insensitively.
+        aliases = intent.async_get_entity_aliases(hass, entity_entry, state=state)
         for name in (state.name, *aliases):
             name = (name or "").strip()
             key = name.casefold()
@@ -136,9 +102,6 @@ def assist_prompt_variables(hass: HomeAssistant) -> dict[str, Any]:
                 continue
             seen_entity_names.add(key)
             names.append(name)
-
-        if not names:
-            continue
 
         entities.append(
             {
@@ -215,7 +178,7 @@ async def async_setup_entry(
     if provider_type == "custom":
         provider = custom_provider(
             config_entry.data.get(CONF_BASE_URL, ""),
-            config_entry.options.get(CONF_MODEL, "whisper-1"),
+            config_entry.options.get(CONF_MODEL, DEFAULT_CUSTOM_MODEL),
             file_field=config_entry.data.get(CONF_FILE_FIELD, "file"),
         )
     else:
@@ -257,19 +220,19 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         unique_id: str,
     ) -> None:
         """Init the STT entity."""
-        self.provider = provider
-        self.api_key = api_key
-        self.temperature = temperature
-        self.prompt = prompt
-        self.streaming = streaming
-        self.model: WhisperModel = provider.get_model(model_name)
+        self._provider = provider
+        self._api_key = api_key
+        self._temperature = temperature
+        self._prompt = prompt
+        self._streaming = streaming
+        self._model: WhisperModel = provider.get_model(model_name)
         self._attr_name = name
         self._attr_unique_id = unique_id
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, unique_id)},
             name=name,
             manufacturer=provider.name,
-            model=self.model.name,
+            model=self._model.name,
         )
         self._client: WhisperTranscriptionClient | None = None
         self._active = 0
@@ -277,7 +240,7 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
     @property
     def supported_languages(self) -> list[str]:
         """Return a list of supported languages."""
-        return self.model.languages
+        return self._model.languages
 
     @property
     def supported_formats(self) -> list[AudioFormats]:
@@ -291,13 +254,8 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
 
     @property
     def supported_bit_rates(self) -> list[AudioBitRates]:
-        """Return a list of supported bit rates."""
-        return [
-            AudioBitRates.BITRATE_8,
-            AudioBitRates.BITRATE_16,
-            AudioBitRates.BITRATE_24,
-            AudioBitRates.BITRATE_32,
-        ]
+        """Return the bit rate used by the client's PCM WAV encoder."""
+        return [AudioBitRates.BITRATE_16]
 
     @property
     def supported_sample_rates(self) -> list[AudioSampleRates]:
@@ -319,9 +277,9 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         """Return activity and configuration details."""
         return {
             "processing": self._active > 0,
-            "provider": self.provider.name,
-            "model": self.model.name,
-            "streaming_upload": self.streaming,
+            "provider": self._provider.name,
+            "model": self._model.name,
+            "streaming_upload": self._streaming,
         }
 
     def _get_client(self) -> WhisperTranscriptionClient:
@@ -329,11 +287,11 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         if self._client is None:
             self._client = WhisperTranscriptionClient(
                 self.hass,
-                self.provider,
-                api_key=self.api_key,
-                model_name=self.model.name,
-                temperature=self.temperature,
-                streaming=self.streaming,
+                self._provider,
+                api_key=self._api_key,
+                model_name=self._model.name,
+                temperature=self._temperature,
+                streaming=self._streaming,
             )
         return self._client
 
@@ -360,8 +318,8 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         self._async_write_activity_state()
         _LOGGER.debug("Processing audio stream: %s", metadata)
         try:
-            language = resolve_language(metadata.language, self.model.languages)
-            prompt = resolve_prompt(self.hass, self.prompt)
+            language = self._model.resolve_language(metadata.language)
+            prompt = resolve_prompt(self.hass, self._prompt)
             text = await self._get_client().transcribe(
                 language=language,
                 prompt=prompt,

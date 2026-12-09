@@ -5,11 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-
 from homeassistant.config_entries import ConfigEntryState
-
 from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME
-
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.openai_whisper_cloud.const import (
@@ -21,7 +18,6 @@ from custom_components.openai_whisper_cloud.const import (
     CONFIG_MINOR_VERSION,
     CONFIG_VERSION,
     DEFAULT_PROMPT,
-    DEFAULT_STREAMING,
     DEFAULT_TEMPERATURE,
     DOMAIN,
 )
@@ -72,7 +68,9 @@ async def test_newer_version_cannot_be_downgraded(hass: Any) -> None:
         (2, "mistral"),
         (3, "cohere"),
         (99, "openai"),  # unknown index falls back
-        ("0", "openai"),  # non-integer falls back
+        (-1, "openai"),  # negative indexes must not wrap around
+        (None, "openai"),  # malformed values fall back
+        ("0", "openai"),  # numeric strings remain supported
     ],
 )
 async def test_migrate_legacy_source_index(
