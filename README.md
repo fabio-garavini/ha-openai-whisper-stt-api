@@ -47,12 +47,9 @@ Currently all GroqCloud Whisper models are free up to 28800 audio seconds per da
 
 ### Models
 
-- `voxtral-mini-transcribe-3` — efficient, low-latency transcription
-- `voxtral-small-transcribe-3` — higher-accuracy transcription
+Currently all Mistral AI models are free up to 1 billion token per month !
 
-Both models support 53 languages and context biasing. The integration sends the prompt as repeated `context_bias` entries, one per comma-separated term. Streamed uploads are not offered because Mistral's file-transcription API expects a completed audio file.
-
-Mistral AI API usage is priced by model. Audio transcription is billed per minute; see [Mistral's current pricing](https://docs.mistral.ai/inference/pricing).
+- `voxtral-mini-latest`
 
 ## Cohere
 
@@ -94,8 +91,6 @@ Any OpenAI-compatible transcription API: llama.cpp server, Speaches, LocalAI, fa
 - `api_key`: (Optional) leave empty if your server does not require authentication
 - `model`: (Required) any model name accepted by your server, e.g. `whisper-1`, `Systran/faster-whisper-large-v3`
 - `file_field`: (Optional, advanced) multipart field name used to upload the audio. Most OpenAI-compatible servers use `file`; whisper-asr-webservice needs `audio_file`. If unsure, keep the default `file` — the integration detects the expected field from a `422` response and retries automatically.
-
-Known model names only adjust language metadata. Custom endpoints always use the generic OpenAI-compatible request fields (`prompt`, `temperature`, and `response_format`) and optional streamed uploads. Provider-specific fields such as Mistral's `context_bias` are only used by the corresponding built-in provider.
 
 ### whisper-asr-webservice 🐳
 

@@ -92,14 +92,7 @@ class FakeTranscriptionServer:
                         record["audio"] += chunk
                         record["audio_arrivals"].append(time.monotonic())
                 else:
-                    value = (await part.read()).decode()
-                    if part.name in record["fields"]:
-                        previous = record["fields"][part.name]
-                        if not isinstance(previous, list):
-                            record["fields"][part.name] = [previous]
-                        record["fields"][part.name].append(value)
-                    else:
-                        record["fields"][part.name] = value
+                    record["fields"][part.name] = (await part.read()).decode()
                 part = await reader.next()
         except (ConnectionResetError, asyncio.IncompleteReadError):
             record["aborted"] = True

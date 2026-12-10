@@ -21,7 +21,7 @@ from .const import (
     DEFAULT_PROMPT,
     DEFAULT_TEMPERATURE,
 )
-from .whisper_provider import LEGACY_MODEL_NAMES, LEGACY_SOURCE_KEYS, PROVIDERS
+from .whisper_provider import LEGACY_SOURCE_KEYS, PROVIDERS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -131,21 +131,13 @@ def _migrate_legacy_data(
 
         model = options.get(CONF_MODEL)
         if isinstance(model, int):
-            # Legacy entries stored the model as an index into the provider's
-            # model list at that time, not the list in the current registry.
-            legacy_models = LEGACY_MODEL_NAMES.get(provider_key)
-            if legacy_models is not None:
-                model = (
-                    legacy_models[model]
-                    if 0 <= model < len(legacy_models)
-                    else provider.default_model
-                )
-            else:
-                model = (
-                    provider.models[model].name
-                    if 0 <= model < len(provider.models)
-                    else provider.default_model
-                )
+            # Legacy entries stored the model as an index into the provider
+            # model list; resolve it to a stable name.
+            model = (
+                provider.models[model].name
+                if 0 <= model < len(provider.models)
+                else provider.default_model
+            )
         model = str(model or provider.default_model)
 
     new_data: dict[str, Any] = {

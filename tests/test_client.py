@@ -16,6 +16,7 @@ from custom_components.openai_whisper_cloud.client import (
     missing_multipart_field,
     wav_header,
 )
+from custom_components.openai_whisper_cloud.const import MAX_AUDIO_SIZE_BYTES
 from custom_components.openai_whisper_cloud.whisper_provider import (
     ApiStyle,
     LanguageParameter,
@@ -492,7 +493,7 @@ async def test_retry_releases_response_before_next_request(hass: Any) -> None:
     first.release.assert_called_once_with()
 
 
-async def test_transcription_retry_on_transient_error(
+async def test_transcriptio_retry_on_transient_error(
     hass: Any,
     transcription_server_factory: Any,
     fast_retries: Any,
@@ -629,66 +630,6 @@ async def test_capability_flags_shape_form(
     req = server.requests[0]
     assert req["chunked"] is False
     assert req["fields"] == {"model": "m", "language": "zh-hans"}
-
-
-async def test_mistral_v3_request_shape(
-    hass: Any,
-    transcription_server_factory: Any,
-) -> None:
-    """Voxtral 3 uses context-bias entries and buffered file uploads."""
-    import dataclasses
-
-    server = await transcription_server_factory([(200, None)])
-    provider = dataclasses.replace(get_provider("mistral"), base_url=server.url)
-    client = make_client(hass, provider, streaming=True)
-    assert (
-        await client.transcribe(
-            language="en",
-            prompt="Northwind, Alder Creek Design, , Rotterdam",
-            channels=1,
-            sample_rate=16000,
-            stream=fast_stream(),
-        )
-        == TEST_TRANSCRIPTION
-    )
-    request = server.requests[0]
-    assert request["chunked"] is False
-    assert request["fields"] == {
-        "model": "voxtral-mini-transcribe-3",
-        "language": "en",
-        "temperature": "0.0",
-        "context_bias": ["Northwind", "Alder Creek Design", "Rotterdam"],
-    }
-
-
-async def test_custom_mistral_model_keeps_generic_request_shape(
-    hass: Any,
-    transcription_server_factory: Any,
-) -> None:
-    """Custom endpoints do not inherit built-in Mistral request fields."""
-    server = await transcription_server_factory([(200, None)])
-    client = make_client(
-        hass,
-        custom_provider(server.url, "voxtral-mini-transcribe-3"),
-        streaming=False,
-    )
-    assert (
-        await client.transcribe(
-            language="en",
-            prompt="Northwind",
-            channels=1,
-            sample_rate=16000,
-            stream=fast_stream(),
-        )
-        == TEST_TRANSCRIPTION
-    )
-    assert server.requests[0]["fields"] == {
-        "model": "voxtral-mini-transcribe-3",
-        "language": "en",
-        "temperature": "0.0",
-        "prompt": "Northwind",
-        "response_format": "json",
-    }
 
 
 async def test_required_language_missing_fails_without_request(
@@ -1111,3 +1052,8 @@ async def test_chat_completions_transient_retry(
         == TEST_TRANSCRIPTION
     )
     assert len(server.requests) == 2
+
+
+async def test_provider_max_audio_bytes_default() -> None:
+    """The default cap is the documented 24.5 MB."""
+    assert MAX_AUDIO_SIZE_BYTES == int(24.5 * 1024 * 1024)

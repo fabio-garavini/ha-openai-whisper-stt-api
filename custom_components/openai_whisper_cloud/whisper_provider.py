@@ -28,13 +28,6 @@ class LanguageParameter(str, Enum):
     LANGUAGE_LIST = "languages[]"
 
 
-class PromptParameter(str, Enum):
-    """Multipart parameter and format used to send transcription context."""
-
-    PROMPT = "prompt"
-    CONTEXT_BIAS = "context_bias"
-
-
 @dataclass(frozen=True)
 class WhisperModel:
     """A single transcription model exposed by a provider."""
@@ -78,7 +71,6 @@ class WhisperProvider:
     api_style: ApiStyle = ApiStyle.TRANSCRIPTIONS
     supports_temperature: bool = True
     supports_prompt: bool = True
-    prompt_parameter: PromptParameter = PromptParameter.PROMPT
     supports_response_format: bool = True
     supports_streaming: bool = True
     multipart_file_field: str = "file"
@@ -98,11 +90,6 @@ class WhisperProvider:
         if self.custom:
             return resolve_transcription_url(self.base_url)
         return f"{self.base_url.rstrip('/')}{self.transcription_path}"
-
-    @property
-    def supports_streamed_uploads(self) -> bool:
-        """Return whether the endpoint accepts audio while it is recorded."""
-        return self.supports_streaming and self.api_style is ApiStyle.TRANSCRIPTIONS
 
     def get_model(self, name: str | None) -> WhisperModel:
         """Return the model matching name, falling back gracefully."""
@@ -148,9 +135,7 @@ def custom_provider(
     """Build a provider instance for a user defined OpenAI-compatible endpoint.
 
     ``file_field`` allows overriding the multipart field name used to upload
-    the audio (e.g. ``audio_file`` for whisper-asr-webservice). Known model
-    names contribute language metadata only; custom endpoints always retain
-    the generic OpenAI-compatible request dialect.
+    the audio (e.g. ``audio_file`` for whisper-asr-webservice).
     """
     return WhisperProvider(
         key="custom",
@@ -167,63 +152,6 @@ def get_provider(key: str) -> WhisperProvider:
     """Return a provider by key, falling back to OpenAI for unknown keys."""
     return PROVIDERS.get(key, PROVIDERS["openai"])
 
-
-# Voxtral 3 file-transcription models accept these ISO-639-1 language hints.
-MISTRAL_ASR_LANGUAGES: Final = [
-    "ar",
-    "bn",
-    "bg",
-    "my",
-    "ca",
-    "zh",
-    "cs",
-    "da",
-    "nl",
-    "en",
-    "et",
-    "tl",
-    "fi",
-    "fr",
-    "de",
-    "el",
-    "gu",
-    "hi",
-    "hu",
-    "is",
-    "id",
-    "it",
-    "ja",
-    "kn",
-    "km",
-    "ko",
-    "lv",
-    "lt",
-    "lb",
-    "mk",
-    "ms",
-    "ml",
-    "mt",
-    "mr",
-    "no",
-    "or",
-    "fa",
-    "pl",
-    "pt",
-    "pa",
-    "ro",
-    "ru",
-    "sr",
-    "sk",
-    "sl",
-    "es",
-    "sv",
-    "ta",
-    "te",
-    "th",
-    "tr",
-    "uk",
-    "vi",
-]
 
 # Cohere Transcribe requires one of these ISO-639-1 languages and does not
 # support automatic language detection on the configured first-gen model.
@@ -293,18 +221,11 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
             base_url="https://api.mistral.ai",
             models=(
                 WhisperModel(
-                    "voxtral-mini-transcribe-3",
-                    languages=MISTRAL_ASR_LANGUAGES,
-                ),
-                WhisperModel(
-                    "voxtral-small-transcribe-3",
-                    languages=MISTRAL_ASR_LANGUAGES,
+                    "voxtral-mini-latest",
+                    languages=["en", "fr", "de", "es", "it", "pt", "nl", "hi", "ar"],
                 ),
             ),
-            default_model="voxtral-mini-transcribe-3",
-            prompt_parameter=PromptParameter.CONTEXT_BIAS,
-            supports_response_format=False,
-            supports_streaming=False,
+            default_model="voxtral-mini-latest",
         ),
         WhisperProvider(
             key="cohere",
@@ -349,21 +270,8 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
 }
 
 
-# Retired model metadata remains available to custom endpoints without exposing
-# obsolete models as options for new built-in provider entries.
-LEGACY_KNOWN_MODELS: Final = (
-    WhisperModel(
-        "voxtral-mini-latest",
-        languages=["en", "fr", "de", "es", "it", "pt", "nl", "hi", "ar"],
-    ),
-)
-
-
 def get_known_model(name: str) -> WhisperModel:
-    """Return model-level capabilities, including retired custom models."""
-    for model in LEGACY_KNOWN_MODELS:
-        if model.name == name:
-            return model
+    """Return capabilities for a known model, including on custom endpoints."""
     for provider in PROVIDERS.values():
         for model in provider.models:
             if model.name == name:
@@ -374,10 +282,3 @@ def get_known_model(name: str) -> WhisperModel:
 # Mapping of the legacy integer CONF_SOURCE indexes (config entry version <= 1)
 # to provider keys. Order must never change: migrations depend on it.
 LEGACY_SOURCE_KEYS: Final = ("openai", "groqcloud", "mistral", "cohere")
-
-# Model lists for providers whose legacy indexes cannot be resolved against the
-# current registry. Mistral had only one model, so every legacy index resolves to
-# its current mini model; index 1 must not become the newly added small model.
-LEGACY_MODEL_NAMES: Final[dict[str, tuple[str, ...]]] = {
-    "mistral": ("voxtral-mini-transcribe-3",),
-}

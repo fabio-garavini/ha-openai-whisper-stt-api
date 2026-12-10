@@ -1,5 +1,7 @@
 """Tests for the provider definitions."""
 
+from homeassistant.const import CONF_API_KEY
+
 from custom_components.openai_whisper_cloud.const import (
     MAX_AUDIO_SIZE_BYTES,
     MIMO_MAX_AUDIO_BYTES,
@@ -10,11 +12,9 @@ from custom_components.openai_whisper_cloud.whisper_provider import (
     COHERE_ASR_LANGUAGES,
     LEGACY_SOURCE_KEYS,
     MIMO_ASR_LANGUAGES,
-    MISTRAL_ASR_LANGUAGES,
     PROVIDERS,
     ApiStyle,
     LanguageParameter,
-    PromptParameter,
     WhisperProvider,
     custom_provider,
     get_provider,
@@ -88,28 +88,6 @@ def test_custom_provider_file_field() -> None:
     )
 
 
-def test_custom_provider_known_and_legacy_models() -> None:
-    """Custom endpoints inherit languages but keep the generic request dialect."""
-    current = custom_provider("https://h", "voxtral-mini-transcribe-3")
-    assert current.models[0].languages == MISTRAL_ASR_LANGUAGES
-    assert current.prompt_parameter is PromptParameter.PROMPT
-    assert current.supports_response_format is True
-    assert current.supports_streaming is True
-
-    legacy = custom_provider("https://h", "voxtral-mini-latest")
-    assert legacy.models[0].languages == [
-        "en",
-        "fr",
-        "de",
-        "es",
-        "it",
-        "pt",
-        "nl",
-        "hi",
-        "ar",
-    ]
-
-
 def test_get_provider_known_and_unknown() -> None:
     """Known keys resolve; unknown keys fall back to OpenAI."""
     assert get_provider("openai").name == "OpenAI"
@@ -178,28 +156,6 @@ def test_openai_provider_models() -> None:
     )
     assert provider.supports_streaming is True
     assert provider.max_audio_bytes == MAX_AUDIO_SIZE_BYTES
-    assert MAX_AUDIO_SIZE_BYTES == int(24.5 * 1024 * 1024)
-
-
-def test_mistral_provider_models() -> None:
-    """Mistral exposes the Voxtral 3 models and file-transcription contract."""
-    provider = get_provider("mistral")
-    assert [model.name for model in provider.models] == [
-        "voxtral-mini-transcribe-3",
-        "voxtral-small-transcribe-3",
-    ]
-    assert provider.default_model == "voxtral-mini-transcribe-3"
-    assert provider.get_model("voxtral-mini-latest").name == (
-        "voxtral-mini-transcribe-3"
-    )
-    assert provider.prompt_parameter is PromptParameter.CONTEXT_BIAS
-    assert provider.supports_temperature is True
-    assert provider.supports_response_format is False
-    assert provider.supports_streaming is False
-    assert provider.supports_prompt is True
-    assert len(MISTRAL_ASR_LANGUAGES) == 53
-    assert len(set(MISTRAL_ASR_LANGUAGES)) == 53
-    assert all(model.languages == MISTRAL_ASR_LANGUAGES for model in provider.models)
 
 
 def test_cohere_provider_capabilities() -> None:
@@ -257,3 +213,17 @@ def test_mimo_size_cap_includes_wav_header_and_base64_padding() -> None:
     assert encoded_size == MIMO_MAX_ENCODED_AUDIO_BYTES
     next_wav_size = wav_size + 1
     assert 4 * ((next_wav_size + 2) // 3) > MIMO_MAX_ENCODED_AUDIO_BYTES
+
+
+def test_api_style_values() -> None:
+    """The API styles are stable string values."""
+    assert ApiStyle.TRANSCRIPTIONS == "transcriptions"
+    assert ApiStyle.CHAT_COMPLETIONS == "chat_completions"
+
+
+def test_custom_transcription_url_ignores_path_rules() -> None:
+    """Custom providers always resolve through the URL rules."""
+    assert custom_provider("http://host:8000/asr", "m").transcription_url == (
+        "http://host:8000/asr"
+    )
+    assert CONF_API_KEY == "api_key"

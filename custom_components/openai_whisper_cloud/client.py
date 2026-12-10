@@ -37,7 +37,7 @@ from .const import (
     REQUEST_TIMEOUT,
     TRANSCRIPTION_TIMEOUT,
 )
-from .whisper_provider import ApiStyle, PromptParameter, WhisperProvider
+from .whisper_provider import ApiStyle, WhisperProvider
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -449,15 +449,7 @@ class WhisperTranscriptionClient:
         if self._provider.supports_temperature:
             fields.append(("temperature", str(self._temperature)))
         if self._provider.supports_prompt and prompt:
-            if self._provider.prompt_parameter is PromptParameter.CONTEXT_BIAS:
-                # Voxtral 3 accepts one context_bias field per keyphrase.
-                fields.extend(
-                    (PromptParameter.CONTEXT_BIAS.value, term.strip())
-                    for term in prompt.split(",")
-                    if term.strip()
-                )
-            else:
-                fields.append((self._provider.prompt_parameter.value, prompt))
+            fields.append(("prompt", prompt))
         if self._provider.supports_response_format:
             fields.append(("response_format", "json"))
         return fields
@@ -552,7 +544,10 @@ class WhisperTranscriptionClient:
         """Return True if audio should be streamed while it is captured."""
         return (
             self._streaming
-            and self._provider.supports_streamed_uploads
+            and self._provider.supports_streaming
+            # Streaming uploads are implemented for multipart transcription
+            # endpoints only; chat completions payloads are always buffered.
+            and self._provider.api_style == ApiStyle.TRANSCRIPTIONS
             and self._streaming_supported is not False
         )
 
