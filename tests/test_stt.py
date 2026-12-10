@@ -489,6 +489,29 @@ async def test_setup_entry_creates_entity(hass: Any) -> None:
     assert state.state == "unknown"
 
 
+async def test_setup_entry_mistral_reports_effective_streaming(hass: Any) -> None:
+    """Mistral reports buffered uploads even when the default preference is on."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        minor_version=1,
+        data={
+            CONF_PROVIDER_TYPE: "mistral",
+            CONF_NAME: "Mistral Whisper",
+            CONF_API_KEY: "k",
+        },
+        options={CONF_MODEL: "voxtral-mini-transcribe-3"},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    state = hass.states.get("stt.mistral_whisper")
+    assert state is not None
+    assert state.attributes["model"] == "voxtral-mini-transcribe-3"
+    assert state.attributes["streaming_upload"] is False
+
+
 async def test_setup_entry_custom_provider(hass: Any) -> None:
     """Custom entries build their provider from the URL and file field."""
     from custom_components.openai_whisper_cloud.whisper_provider import (

@@ -49,17 +49,6 @@ async def test_current_format_entry_only_bumps_version(hass: Any) -> None:
     assert hass.states.get("stt.n") is not None
 
 
-async def test_newer_version_cannot_be_downgraded(hass: Any) -> None:
-    """Entries from a newer integration version refuse to migrate."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        version=CONFIG_VERSION + 1,
-        data={CONF_PROVIDER_TYPE: "openai", CONF_NAME: "N", CONF_API_KEY: "k"},
-    )
-    await setup_legacy_entry(hass, entry)
-    assert entry.state is ConfigEntryState.MIGRATION_ERROR
-
-
 @pytest.mark.parametrize(
     ("source", "expected_provider"),
     [
@@ -105,6 +94,18 @@ async def test_migrate_legacy_model_index_out_of_range(hass: Any) -> None:
     await setup_legacy_entry(hass, entry)
     assert entry.data[CONF_PROVIDER_TYPE] == "openai"
     assert entry.options[CONF_MODEL] == "gpt-4o-mini-transcribe"
+
+
+@pytest.mark.parametrize("model_index", [0, 1, 99])
+def test_migrate_legacy_mistral_model_index(model_index: int) -> None:
+    """Adding Voxtral Small does not change legacy Mistral index semantics."""
+    from custom_components.openai_whisper_cloud import _migrate_legacy_data
+
+    _, options = _migrate_legacy_data(
+        {"source": 2, CONF_NAME: "Legacy", CONF_API_KEY: "k"},
+        {CONF_MODEL: model_index},
+    )
+    assert options[CONF_MODEL] == "voxtral-mini-transcribe-3"
 
 
 async def test_migrate_legacy_custom_provider(hass: Any) -> None:
@@ -174,17 +175,6 @@ async def test_migrate_pre_1_1_settings_stored_in_data(hass: Any) -> None:
     assert CONF_PROMPT not in entry.data
 
 
-async def test_migrate_legacy_version_too_high(hass: Any) -> None:
-    """Legacy entries claiming a newer version refuse to migrate."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        version=4,
-        data={"source": 0, CONF_NAME: "Legacy", CONF_API_KEY: "k"},
-    )
-    await setup_legacy_entry(hass, entry)
-    assert entry.state is ConfigEntryState.MIGRATION_ERROR
-
-
 async def test_entry_unloads_cleanly(hass: Any) -> None:
     """Unloading removes the entity."""
     entry = MockConfigEntry(
@@ -234,7 +224,6 @@ async def test_migrate_refuses_future_versions_directly(hass: Any) -> None:
     """The migration guards refuse entries from newer releases."""
     from custom_components.openai_whisper_cloud import async_migrate_entry
 
-    # current format, but from a future release of the integration
     future = MockConfigEntry(
         domain=DOMAIN,
         version=CONFIG_VERSION + 1,
@@ -244,7 +233,6 @@ async def test_migrate_refuses_future_versions_directly(hass: Any) -> None:
     future.add_to_hass(hass)
     assert await async_migrate_entry(hass, future) is False
 
-    # legacy shaped data claiming a future version (historical bug shape)
     legacy = MockConfigEntry(
         domain=DOMAIN,
         version=4,

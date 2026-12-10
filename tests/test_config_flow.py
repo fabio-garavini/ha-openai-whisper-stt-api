@@ -327,6 +327,9 @@ async def test_builtin_schema_hides_unsupported_options(hass: Any) -> None:
     assert schema_fields(
         {"data_schema": _builtin_schema(get_provider("xiaomimimo"), True)}
     ) == {"name", "api_key", "model"}
+    assert schema_fields(
+        {"data_schema": _builtin_schema(get_provider("mistral"), True)}
+    ) == {"name", "api_key", "model", "temperature", "prompt"}
 
 
 async def test_whisper_step_success(hass: Any) -> None:
@@ -775,37 +778,36 @@ async def test_options_flow_custom_provider(hass: Any) -> None:
     assert entry.options[CONF_MODEL] == "other-model"
 
 
-async def test_options_flow_restricted_provider(hass: Any) -> None:
-    """MiMo entries only offer the model."""
+@pytest.mark.parametrize(
+    ("provider_key", "model_name"),
+    [
+        ("xiaomimimo", "mimo-v2.5-asr"),
+        ("cohere", "cohere-transcribe-03-2026"),
+    ],
+)
+async def test_options_flow_restricted_provider(
+    hass: Any, provider_key: str, model_name: str
+) -> None:
+    """Providers without optional capabilities only offer the model."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         version=2,
         minor_version=1,
-        data={CONF_PROVIDER_TYPE: "xiaomimimo", CONF_NAME: "MiMo", CONF_API_KEY: "k"},
-        options={CONF_MODEL: "mimo-v2.5-asr"},
+        data={
+            CONF_PROVIDER_TYPE: provider_key,
+            CONF_NAME: provider_key,
+            CONF_API_KEY: "k",
+        },
+        options={CONF_MODEL: model_name},
     )
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert schema_fields(result) == {"model"}
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"model": "mimo-v2.5-asr"}
+        result["flow_id"], {"model": model_name}
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert entry.options == {CONF_MODEL: "mimo-v2.5-asr"}
-
-
-async def test_options_flow_cohere_provider(hass: Any) -> None:
-    """Cohere entries only offer the model."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        version=2,
-        minor_version=1,
-        data={CONF_PROVIDER_TYPE: "cohere", CONF_NAME: "Cohere", CONF_API_KEY: "k"},
-        options={CONF_MODEL: "cohere-transcribe-03-2026"},
-    )
-    entry.add_to_hass(hass)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert schema_fields(result) == {"model"}
+    assert entry.options == {CONF_MODEL: model_name}
 
 
 async def test_reconfigure_custom_invalid_url(hass: Any) -> None:

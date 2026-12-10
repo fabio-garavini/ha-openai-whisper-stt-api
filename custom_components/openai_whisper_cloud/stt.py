@@ -279,7 +279,9 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
             "processing": self._active > 0,
             "provider": self._provider.name,
             "model": self._model.name,
-            "streaming_upload": self._streaming,
+            "streaming_upload": (
+                self._streaming and self._provider.supports_streamed_uploads
+            ),
         }
 
     def _get_client(self) -> WhisperTranscriptionClient:
