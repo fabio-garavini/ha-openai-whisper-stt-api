@@ -22,6 +22,7 @@ from homeassistant.components.stt import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -44,6 +45,7 @@ from .const import (
     DOMAIN,
 )
 from .whisper_provider import (
+    ApiStyle,
     WhisperModel,
     WhisperProvider,
     custom_provider,
@@ -182,7 +184,12 @@ async def async_setup_entry(
             file_field=config_entry.data.get(CONF_FILE_FIELD, "file"),
         )
     else:
-        provider = get_provider(provider_type)
+        try:
+            provider = get_provider(provider_type)
+        except KeyError as err:
+            raise ConfigEntryError(
+                f"Unknown transcription provider: {provider_type}"
+            ) from err
 
     async_add_entities(
         [
@@ -236,6 +243,15 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         )
         self._client: WhisperTranscriptionClient | None = None
         self._active = 0
+        # Track the timestamp observed at the previous public entry point. The
+        # internal HTTP wrapper updates the framework's private timestamp before
+        # calling us, while Assist invokes the public method directly.
+        self._last_processed_timestamp: str | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Synchronize restored framework bookkeeping after entity restoration."""
+        await super().async_added_to_hass()
+        self._last_processed_timestamp = self._SpeechToTextEntity__last_processed
 
     @property
     def supported_languages(self) -> list[str]:
@@ -275,11 +291,20 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return activity and configuration details."""
+        if self._client is not None:
+            streaming_enabled = self._client.streaming_enabled
+        else:
+            streaming_enabled = (
+                self._streaming
+                and self._provider.supports_streaming
+                and self._provider.api_style is ApiStyle.TRANSCRIPTIONS
+            )
         return {
             "processing": self._active > 0,
             "provider": self._provider.name,
             "model": self._model.name,
-            "streaming_upload": self._streaming,
+            "streaming_upload": streaming_enabled,
+            "streaming_upload_configured": self._streaming,
         }
 
     def _get_client(self) -> WhisperTranscriptionClient:
@@ -307,13 +332,17 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
         """Process an audio stream to text.
 
         The framework defines the STT entity state as the time the last
-        transcription started, but only its internal wrapper (used by the
-        HTTP API) maintains it: the assist pipeline calls this public
-        method directly. Do the same bookkeeping here so the state is
-        maintained whichever entry point is used, and mirror live activity
-        in the ``processing`` attribute.
+        transcription started. Its internal wrapper (used by the HTTP API)
+        updates the timestamp before calling this method, whereas Assist calls
+        this public method directly. Update it only for direct calls so both
+        entry points maintain state without producing two distinct timestamps.
+        Live activity is mirrored in the ``processing`` attribute.
         """
-        self._SpeechToTextEntity__last_processed = dt_util.utcnow().isoformat()
+        last_processed = self._SpeechToTextEntity__last_processed
+        if last_processed == self._last_processed_timestamp:
+            last_processed = dt_util.utcnow().isoformat()
+            self._SpeechToTextEntity__last_processed = last_processed
+        self._last_processed_timestamp = last_processed
         self._active += 1
         self._async_write_activity_state()
         _LOGGER.debug("Processing audio stream: %s", metadata)
@@ -332,5 +361,5 @@ class OpenAIWhisperEntity(SpeechToTextEntity):
             self._async_write_activity_state()
         if text is None:
             return SpeechResult("", SpeechResultState.ERROR)
-        _LOGGER.debug("Transcription: %s", text)
+        _LOGGER.debug("Transcription returned %d characters", len(text))
         return SpeechResult(text, SpeechResultState.SUCCESS)

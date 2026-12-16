@@ -20,9 +20,11 @@ This HA custom integration lets you use any compatible OpenAI API (OpenAI, GroqC
 
 ### Models
 
-- `gpt-transcribe` - [Recommended](https://developers.openai.com/api/docs/guides/speech-to-text) OpenAI transcription model
+- `gpt-transcribe` - [Recommended](https://developers.openai.com/api/docs/guides/speech-to-text) OpenAI transcription model and the default for new entries
 - `gpt-4o-mini-transcribe`, `gpt-4o-transcribe` - Previous generation OpenAI transcription models
 - `whisper-1` - Despite the name this is the *whisper-large-v2* model
+
+**Deprecation notice:** OpenAI has announced that `whisper-1`, `gpt-4o-transcribe`, and `gpt-4o-mini-transcribe` will shut down on **February 26, 2027**. Existing entries keep their configured model; select `gpt-transcribe` in the integration options to migrate.
 
 ## GroqCloud
 
@@ -59,7 +61,7 @@ Currently all Mistral AI models are free up to 1 billion token per month !
 
 ### Models
 
-- `cohere-transcribe-03-2026` — served through Cohere's v2 audio API. The API does not accept a prompt, temperature, or streamed uploads, so those options are not shown for this provider.
+- `cohere-transcribe-03-2026` — served through Cohere's v2 audio API. Temperature is configurable; prompts and streamed uploads are not supported, so those options are not shown for this provider.
 
 ## Xiaomi MiMo
 
@@ -139,12 +141,14 @@ Before configuring the integration you must first install the `custom_integratio
 
 These are the parameters that you can configure:
 
-- `api_key`: (Required) api key
+- `api_key`: Required by built-in providers; optional for custom endpoints
 - `model`: (Required) Check your source API
-- `temperature`: (Optional) Sampling temperature between 0 and 1. Default `0`. Not offered for providers that do not support it (e.g. Cohere).
+- `temperature`: (Optional) Sampling temperature between 0 and 1. Default `0`. Not offered for providers that do not support it (e.g. Xiaomi MiMo).
 - `prompt`: (Optional) Can be used to **improve speech recognition** of words or even names. Default `""`
   <br>You have to provide a list of words or names separated by a comma `, `
   <br>Example: `"open, close, Chat GPT-3, DALL·E"`.
+
+  For Mistral AI, the integration sends this text using the native `context_bias` field instead of the OpenAI-compatible `prompt` field.
 
   The prompt can also be a Home Assistant **template**, which is rendered fresh before *every* transcription. This lets you bias the model with the words that actually exist in your home (entity, area or script names) without maintaining the list by hand, e.g.:
 
@@ -177,6 +181,7 @@ These are the parameters that you can configure:
   **Note**: transcription APIs limit the prompt size (`whisper-1` accepts about 224 tokens, the `gpt-4o-*` models 1024), so keep the generated list focused on the words you actually speak.
 
 - `streaming_upload`: (Optional) **Stream the audio to the provider while it is still being recorded** instead of uploading it after the recording completes. Default: on. See [Streaming uploads](#streaming-uploads-).
+Valid blank transcriptions always return an empty successful STT result: no speech was detected, so this is not a transcription failure. Home Assistant's Assist pipeline reports it as `stt-no-text-recognized`, which compatible voice satellites handle without an error tone after silence or a false wake-word activation. Behavior depends on the satellite firmware. Operational failures such as HTTP errors, timeouts, and malformed responses still return `ERROR`.
 
 ## Streaming uploads ⚡
 
@@ -195,7 +200,7 @@ Two more runtime behaviors make transcription robust for every provider:
 
 ## Diagnostics 🩺
 
-The integration supports Home Assistant's *Download diagnostics* (menu on the integration entry): it reports the entry configuration with the API key redacted, which is safe to attach to a bug report.
+The integration supports Home Assistant's *Download diagnostics* (menu on the integration entry): it reports the entry configuration with API keys and custom endpoint URLs redacted so credentials, URL userinfo, query tokens, and fragments are not exposed.
 
 ## Development 🧪
 
@@ -233,8 +238,9 @@ Because that state format is fixed by Home Assistant (`@final` in the base class
 |---|---|
 | `processing` | `true` while a transcription is running |
 | `provider` | Provider name (e.g. `OpenAI`, `Custom`) |
-| `model` | Model name (e.g. `gpt-4o-mini-transcribe`) |
-| `streaming_upload` | Whether uploads are streamed while recording |
+| `model` | Model name (e.g. `gpt-transcribe`) |
+| `streaming_upload` | Whether the next upload will effectively use streaming, including automatic fallback state |
+| `streaming_upload_configured` | The configured streaming preference |
 
 This makes it easy to build automations, e.g. trigger on `state` changes (each transcription updates it) or on `processing` turning `true`/`false`.
 

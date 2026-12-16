@@ -25,9 +25,13 @@ import json
 import logging
 import math
 import struct
+import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Final
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -43,8 +47,22 @@ _LOGGER = logging.getLogger(__name__)
 
 # Statuses worth one retry: rate limiting and transient server errors.
 RETRYABLE_STATUSES: Final = frozenset({429, 500, 502, 503, 504})
+# Authentication, throttling, and server failures say nothing about whether an
+# endpoint accepts chunked uploads. Only these rejections can teach us that.
+STREAMING_INCOMPATIBILITY_STATUSES: Final = frozenset({400, 404, 405, 411, 415, 422})
 RETRY_DELAY: Final = 1.0
+# Maximum time a retry may add to a transcription's latency. Longer server
+# delays are reported to the caller instead of being clamped or awaited.
 RETRY_DELAY_MAX: Final = 5.0
+
+# Transcriptions are small textual responses. A hard bound prevents a broken or
+# hostile endpoint from making the integration buffer an unlimited body.
+MAX_RESPONSE_BODY_BYTES: Final = 1024 * 1024
+
+# Only known audio field names may be learned from a FastAPI validation error.
+# In particular, missing model/language/task fields must never replace the file
+# field and turn the next request into an audio-less form upload.
+MULTIPART_FILE_FIELDS: Final = frozenset({"file", "audio_file", "audio", "data"})
 
 # The buffered request starts after the recording is complete, so the whole
 # timeout can be spent on upload plus processing.
@@ -62,6 +80,19 @@ UNKNOWN_SIZE: Final = 0xFFFFFFFF
 
 class AudioTooLargeError(Exception):
     """Raised when the audio stream exceeds the maximum upload size."""
+
+
+class ResponseTooLargeError(aiohttp.ClientError):
+    """Raised when a transcription response exceeds the body size limit."""
+
+
+def sanitize_url(url: str) -> str:
+    """Remove credentials, query parameters, and fragments before logging."""
+    parts = urlsplit(url)
+    # Keep the original host/port spelling (including IPv6 brackets), dropping
+    # anything before the last '@' in the authority's optional userinfo.
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
 def wav_header(channels: int, sample_rate: int, data_size: int) -> bytes:
@@ -110,7 +141,7 @@ def missing_multipart_field(body: str) -> str | None:
         message = str(item.get("msg", "")).lower()
         if error_type.endswith("missing") or "required" in message:
             name = loc[-1]
-            if isinstance(name, str) and name and name != "body":
+            if isinstance(name, str) and name in MULTIPART_FILE_FIELDS:
                 return name
     return None
 
@@ -164,37 +195,71 @@ class WhisperTranscriptionClient:
                 return None
             if self._streaming_enabled():
                 chunks: list[bytes] = []
-                field_before = self._file_field
-                text, streaming_rejected = await self._transcribe_streamed(
-                    language=language,
-                    prompt=prompt,
-                    channels=channels,
-                    sample_rate=sample_rate,
-                    stream=stream,
-                    chunks=chunks,
+                audio_queue: asyncio.Queue[bytes | BaseException | None] = (
+                    asyncio.Queue()
                 )
-                if text is not None:
+                # aiohttp may close its request writer as soon as an early
+                # response arrives. Capture independently so that cannot close
+                # the caller's audio generator and truncate a buffered retry.
+                capture_task = asyncio.create_task(
+                    self._capture_stream(stream, chunks, audio_queue)
+                )
+                try:
+                    field_before = self._file_field
+                    (
+                        text,
+                        streaming_rejected,
+                        retry_delay,
+                    ) = await self._transcribe_streamed(
+                        language=language,
+                        prompt=prompt,
+                        channels=channels,
+                        sample_rate=sample_rate,
+                        audio_queue=audio_queue,
+                    )
+                    if text is not None:
+                        return text
+                    if retry_delay is not None and retry_delay > RETRY_DELAY_MAX:
+                        _LOGGER.info(
+                            "Not retrying streamed transcription: server delay "
+                            "%.1fs exceeds the %.1fs latency budget",
+                            retry_delay,
+                            RETRY_DELAY_MAX,
+                        )
+                        return None
+                    await capture_task
+                    if retry_delay is not None:
+                        # For a streamed attempt, the buffered fallback is also its
+                        # one retry. Finish capture first, then honor Retry-After.
+                        if retry_delay:
+                            _LOGGER.info(
+                                "Retrying streamed transcription as buffered in %.1fs",
+                                retry_delay,
+                            )
+                            await asyncio.sleep(retry_delay)
+                    _LOGGER.debug("Falling back to a buffered upload")
+                    text = await self._transcribe_buffered(
+                        chunks,
+                        language=language,
+                        prompt=prompt,
+                        channels=channels,
+                        sample_rate=sample_rate,
+                    )
+                    if (
+                        text is not None
+                        and streaming_rejected
+                        and self._file_field == field_before
+                    ):
+                        # Latch only after an HTTP rejection followed by a working
+                        # buffered request. A transient network failure says
+                        # nothing about the provider's streaming capability.
+                        # A learned multipart field also deserves another try.
+                        self._disable_streaming()
                     return text
-                _LOGGER.debug("Falling back to a buffered upload")
-                await self._collect(stream, chunks)
-                text = await self._transcribe_buffered(
-                    chunks,
-                    language=language,
-                    prompt=prompt,
-                    channels=channels,
-                    sample_rate=sample_rate,
-                )
-                if (
-                    text is not None
-                    and streaming_rejected
-                    and self._file_field == field_before
-                ):
-                    # Latch only after an HTTP rejection followed by a working
-                    # buffered request. A transient network failure says
-                    # nothing about the provider's streaming capability.
-                    # A learned multipart field also deserves another try.
-                    self._disable_streaming()
-                return text
+                finally:
+                    if not capture_task.done():
+                        capture_task.cancel()
+                    await asyncio.gather(capture_task, return_exceptions=True)
 
             chunks = await self._collect(stream, [])
             return await self._transcribe_buffered(
@@ -213,7 +278,7 @@ class WhisperTranscriptionClient:
         except (TimeoutError, aiohttp.ClientError) as err:
             # Unexpected network failure (e.g. the connection dropped while
             # reading the response); the specific paths log their own errors.
-            _LOGGER.error("Error during transcription: %s", err)
+            _LOGGER.error("Error during transcription (%s)", type(err).__name__)
             return None
 
     async def _transcribe_streamed(
@@ -223,15 +288,14 @@ class WhisperTranscriptionClient:
         prompt: str,
         channels: int,
         sample_rate: int,
-        stream: AsyncIterable[bytes],
-        chunks: list[bytes],
-    ) -> tuple[str | None, bool]:
-        """Upload audio during capture and report whether streaming was rejected.
+        audio_queue: asyncio.Queue[bytes | BaseException | None],
+    ) -> tuple[str | None, bool, float | None]:
+        """Upload audio during capture and describe any required fallback.
 
-        The captured audio is teed into ``chunks`` so that a failed streamed
-        attempt can be retried buffered without losing any samples. The second
-        return value distinguishes an HTTP rejection from a network or response
-        parsing failure; only the former should disable future streamed uploads.
+        Audio arrives through an independently populated queue so an early
+        response cannot stop capture needed by a buffered retry. The second
+        return value identifies only established streaming incompatibilities;
+        the third is the server-requested delay for a transient-error fallback.
         """
         boundary = uuid.uuid4().hex
         headers = {
@@ -243,46 +307,89 @@ class WhisperTranscriptionClient:
         # The CRLF is the delimiter of the audio part; it must not be
         # part of the audio data.
         tail = f"\r\n--{boundary}--\r\n".encode()
-        size = 0
-        too_large = False
+        loop = asyncio.get_running_loop()
+        upload_complete = asyncio.Event()
+        response_deadline: float | None = None
 
         async def body() -> AsyncIterator[bytes]:
-            nonlocal size, too_large
+            nonlocal response_deadline
             yield preamble
-            async for chunk in stream:
-                size += len(chunk)
-                chunks.append(chunk)
-                if size > self._provider.max_audio_bytes:
-                    too_large = True
-                    raise AudioTooLargeError
-                yield chunk
+            while (item := await audio_queue.get()) is not None:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
             yield tail
+            # Audio capture has no total timeout. Once it ends, however, the
+            # response headers and body share one absolute processing deadline.
+            response_deadline = loop.time() + TRANSCRIPTION_TIMEOUT
+            upload_complete.set()
 
-        _LOGGER.debug("Streaming audio to %s", self._provider.transcription_url)
-        try:
-            response = await self._session.post(
+        _LOGGER.debug(
+            "Streaming audio to %s", sanitize_url(self._provider.transcription_url)
+        )
+        response: aiohttp.ClientResponse | None = None
+        completed_responses: list[aiohttp.ClientResponse] = []
+
+        async def post_and_remember_response() -> aiohttp.ClientResponse:
+            """Retain the response before the task can enter a cancelled state."""
+            completed = await self._session.post(
                 self._provider.transcription_url,
                 data=body(),
                 headers=headers,
                 timeout=STREAMED_TIMEOUT,
             )
-        except (TimeoutError, aiohttp.ClientError) as err:
-            if too_large:
-                # The generator aborts the request when the cap is hit; the
-                # error is raised by aiohttp wrapped in a ClientError.
-                raise AudioTooLargeError from err
-            _LOGGER.debug("Streamed upload failed: %s", err)
-            return None, False
+            completed_responses.append(completed)
+            return completed
 
-        if too_large:  # pragma: no cover - aiohttp always propagates the
-            # generator exception before a response can be returned
-            raise AudioTooLargeError
+        response_task = asyncio.create_task(post_and_remember_response())
+        upload_task = asyncio.create_task(upload_complete.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (response_task, upload_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if response_task in done:
+                response = await response_task
+            else:
+                assert response_deadline is not None
+                async with asyncio.timeout_at(response_deadline):
+                    response = await response_task
+        except (TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.debug("Streamed upload failed (%s)", type(err).__name__)
+            return None, False, None
+        finally:
+            upload_task.cancel()
+            if not response_task.done():
+                response_task.cancel()
+            try:
+                await asyncio.gather(response_task, upload_task, return_exceptions=True)
+            finally:
+                if response is None and completed_responses:
+                    # Cancellation can arrive after the task completes but before
+                    # its result is assigned above. Do not leak that response even
+                    # if the task itself has since entered the cancelled state.
+                    completed_responses[0].release()
+                elif response is not None and sys.exc_info()[0] is not None:
+                    # The response may also be assigned before cancellation is
+                    # delivered during cleanup, in which case it is not processed.
+                    response.release()
+
+        assert response is not None
+        if response_deadline is None:
+            # A server can respond before consuming the entire upload. Its
+            # response phase starts no later than receipt of the headers.
+            response_deadline = loop.time() + TRANSCRIPTION_TIMEOUT
         if response.status != 200:
             try:
-                error_body = await response.text(errors="replace")
+                error_body = await self._read_response_body(
+                    response, deadline=response_deadline
+                )
             except (TimeoutError, aiohttp.ClientError) as err:
-                _LOGGER.debug("Failed to read the streamed error response: %s", err)
-                return None, False
+                _LOGGER.debug(
+                    "Failed to read the streamed error response (%s)",
+                    type(err).__name__,
+                )
+                return None, False, None
             _LOGGER.debug(
                 "Streamed upload rejected with status %d: %s",
                 response.status,
@@ -292,14 +399,29 @@ class WhisperTranscriptionClient:
                 missing := missing_multipart_field(error_body)
             ):
                 self._learn_file_field(missing)
-            return None, True
+            retry_delay = (
+                self._retry_delay(response)
+                if response.status in RETRYABLE_STATUSES
+                else None
+            )
+            return (
+                None,
+                response.status in STREAMING_INCOMPATIBILITY_STATUSES,
+                retry_delay,
+            )
         try:
-            return await self._parse_response(response), False
+            return (
+                await self._parse_response(response, deadline=response_deadline),
+                False,
+                None,
+            )
         except (TimeoutError, aiohttp.ClientError) as err:
             # The connection died while reading the response; fall back to
             # a buffered retry.
-            _LOGGER.debug("Failed to read the streamed response: %s", err)
-            return None, False
+            _LOGGER.debug(
+                "Failed to read the streamed response (%s)", type(err).__name__
+            )
+            return None, False, None
 
     async def _transcribe_buffered(
         self,
@@ -321,15 +443,16 @@ class WhisperTranscriptionClient:
         _LOGGER.debug("Encoded %.2f MB of audio to WAV", len(wav_data) / (1024 * 1024))
 
         try:
-            response = await self._post_with_retries(
+            response, error_body = await self._post_with_retries(
                 wav_data, language=language, prompt=prompt
             )
         except (TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.error("Error during transcription: %s", err)
+            _LOGGER.error("Error during transcription (%s)", type(err).__name__)
             return None
 
         if response.status != 200:
-            error_body = await response.text(errors="replace")
+            if error_body is None:
+                error_body = await self._read_response_body(response)
             _LOGGER.error(
                 "Transcription request failed with status %d: %s",
                 response.status,
@@ -340,7 +463,7 @@ class WhisperTranscriptionClient:
 
     async def _post_with_retries(
         self, wav_data: bytes, *, language: str | None, prompt: str
-    ) -> aiohttp.ClientResponse:
+    ) -> tuple[aiohttp.ClientResponse, str | None]:
         """Post the buffered request, retrying once on recoverable responses.
 
         Two cases are worth a retry: a 422 that names the multipart field
@@ -350,7 +473,9 @@ class WhisperTranscriptionClient:
         name takes effect on the retry.
         """
         response: aiohttp.ClientResponse | None = None
-        for attempt in (1, 2):
+        error_body: str | None = None
+        for attempt in (1, 2):  # pragma: no branch - attempt two always breaks
+            error_body = None
             request_kwargs = await self._prepare_request(
                 wav_data, language=language, prompt=prompt
             )
@@ -363,13 +488,22 @@ class WhisperTranscriptionClient:
             if attempt == 2:
                 break
             if response.status == 422:
-                body = await response.text(errors="replace")
-                missing = missing_multipart_field(body)
+                error_body = await self._read_response_body(response)
+                missing = missing_multipart_field(error_body)
                 if missing and missing != self._file_field:
                     self._learn_file_field(missing)
                     continue
             if response.status in RETRYABLE_STATUSES:
                 delay = self._retry_delay(response)
+                if delay > RETRY_DELAY_MAX:
+                    _LOGGER.info(
+                        "Not retrying transcription after status %d: server delay "
+                        "%.1fs exceeds the %.1fs latency budget",
+                        response.status,
+                        delay,
+                        RETRY_DELAY_MAX,
+                    )
+                    break
                 # Do not hold an unread connection while waiting to retry.
                 response.release()
                 _LOGGER.info(
@@ -381,7 +515,7 @@ class WhisperTranscriptionClient:
                 continue
             break
         assert response is not None
-        return response
+        return response, error_body
 
     async def _prepare_request(
         self, wav_data: bytes, *, language: str | None, prompt: str
@@ -449,7 +583,15 @@ class WhisperTranscriptionClient:
         if self._provider.supports_temperature:
             fields.append(("temperature", str(self._temperature)))
         if self._provider.supports_prompt and prompt:
-            fields.append(("prompt", prompt))
+            if self._provider.key == "mistral":
+                # Mistral expects one repeated context_bias field per term.
+                fields.extend(
+                    ("context_bias", term.strip())
+                    for term in prompt.split(",")
+                    if term.strip()
+                )
+            else:
+                fields.append(("prompt", prompt))
         if self._provider.supports_response_format:
             fields.append(("response_format", "json"))
         return fields
@@ -474,6 +616,28 @@ class WhisperTranscriptionClient:
         )
         return "".join(parts).encode()
 
+    async def _capture_stream(
+        self,
+        stream: AsyncIterable[bytes],
+        chunks: list[bytes],
+        audio_queue: asyncio.Queue[bytes | BaseException | None],
+    ) -> None:
+        """Capture audio independently of the HTTP request writer."""
+        size = 0
+        try:
+            async for chunk in stream:
+                size += len(chunk)
+                chunks.append(chunk)
+                if size > self._provider.max_audio_bytes:
+                    raise AudioTooLargeError
+                await audio_queue.put(chunk)
+        except BaseException as err:
+            # Propagate capture failures to both the request writer and caller.
+            await audio_queue.put(err)
+            raise
+        finally:
+            await audio_queue.put(None)
+
     async def _collect(
         self, stream: AsyncIterable[bytes], chunks: list[bytes]
     ) -> list[bytes]:
@@ -486,14 +650,80 @@ class WhisperTranscriptionClient:
                 raise AudioTooLargeError
         return chunks
 
-    async def _parse_response(self, response: aiohttp.ClientResponse) -> str | None:
-        """Extract the transcription text from a provider response."""
-        body = await response.text(errors="replace")
+    @staticmethod
+    async def _read_response_body(
+        response: aiohttp.ClientResponse, *, deadline: float | None = None
+    ) -> str:
+        """Read a bounded response body, optionally before an absolute deadline."""
+        if (
+            response.content_length is not None
+            and response.content_length > MAX_RESPONSE_BODY_BYTES
+        ):
+            response.release()
+            raise ResponseTooLargeError(
+                f"Response exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
+            )
+
+        async def read_limited() -> bytes:
+            data = bytearray()
+            while len(data) <= MAX_RESPONSE_BODY_BYTES:
+                # A short read is not necessarily EOF. Keep reading so a
+                # truncated Content-Length response still raises ClientError.
+                chunk = await response.content.read(
+                    min(65536, MAX_RESPONSE_BODY_BYTES + 1 - len(data))
+                )
+                if not chunk:
+                    break
+                data.extend(chunk)
+            return bytes(data)
+
         try:
-            result: Any = json.loads(body)
-        except ValueError:
-            # Plain text response (e.g. whisper-asr-webservice /asr)
-            result = body
+            if deadline is None:
+                body = await read_limited()
+            else:
+                async with asyncio.timeout_at(deadline):
+                    body = await read_limited()
+        except BaseException:
+            response.release()
+            raise
+        if len(body) > MAX_RESPONSE_BODY_BYTES:
+            response.release()
+            raise ResponseTooLargeError(
+                f"Response exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
+            )
+        # Streaming reads do not populate ClientResponse._body, so
+        # get_encoding() cannot compute its fallback. Transcription APIs use
+        # UTF-8 unless they explicitly declare another charset.
+        try:
+            return body.decode(response.charset or "utf-8", errors="replace")
+        except LookupError:
+            # A malformed charset is a provider protocol detail, not a reason
+            # to escape transcription or leak the response cleanup path.
+            return body.decode("utf-8", errors="replace")
+
+    async def _parse_response(
+        self, response: aiohttp.ClientResponse, *, deadline: float | None = None
+    ) -> str | None:
+        """Extract transcription text according to the response Content-Type."""
+        body = await self._read_response_body(response, deadline=deadline)
+        content_type = response.headers.get("Content-Type", "")
+        content_type = content_type.partition(";")[0].strip().lower()
+        is_json = content_type == "application/json" or content_type.endswith("+json")
+        result: Any = None
+        if is_json:
+            try:
+                result = json.loads(body)
+            except ValueError:
+                # An advertised JSON response must not silently become text;
+                # proxy and login pages often arrive with a successful status.
+                pass
+        elif content_type in ("", "text/plain", "application/octet-stream"):
+            try:
+                result = json.loads(body)
+            except ValueError:
+                # Plain text response (e.g. whisper-asr-webservice /asr).
+                result = body
+        # HTML and all other unrelated media types remain invalid.
         transcription: Any
         if isinstance(result, dict):
             if "text" in result:
@@ -514,14 +744,14 @@ class WhisperTranscriptionClient:
         if not isinstance(transcription, str):
             _LOGGER.error("Provider returned an invalid response: %s", body[:500])
             return None
-        transcription = transcription.strip()
-        if not transcription:
-            _LOGGER.error("Provider returned an empty transcription")
-            return None
-        return transcription
+        # Empty speech is a valid, successful transcription. None is reserved
+        # for transport, protocol, and provider failures.
+        return transcription.strip()
 
     def _learn_file_field(self, name: str) -> None:
-        """Remember the multipart field the provider expects."""
+        """Remember a recognized multipart audio field the provider expects."""
+        if name not in MULTIPART_FILE_FIELDS:
+            return
         if name != self._file_field:
             _LOGGER.info(
                 "Provider expects the audio in multipart field '%s' instead of '%s'",
@@ -551,13 +781,30 @@ class WhisperTranscriptionClient:
             and self._streaming_supported is not False
         )
 
+    @property
+    def streaming_enabled(self) -> bool:
+        """Whether streaming is currently effective after learned fallbacks."""
+        return self._streaming_enabled()
+
     @staticmethod
-    def _retry_delay(response: aiohttp.ClientResponse) -> float:
-        """Return the delay before a retry, honoring a numeric Retry-After."""
+    def _retry_delay(
+        response: aiohttp.ClientResponse, *, now: datetime | None = None
+    ) -> float:
+        """Return the full numeric or HTTP-date Retry-After delay in seconds."""
+        value = response.headers.get("Retry-After")
+        if value is None:
+            return RETRY_DELAY
         try:
-            delay = float(response.headers.get("Retry-After", RETRY_DELAY))
+            delay = float(value)
         except ValueError:
-            delay = RETRY_DELAY
+            try:
+                retry_at = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                return RETRY_DELAY
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            current_time = now or datetime.now(timezone.utc)
+            delay = (retry_at - current_time).total_seconds()
         if not math.isfinite(delay):
-            delay = RETRY_DELAY
-        return min(max(delay, 0.0), RETRY_DELAY_MAX)
+            return RETRY_DELAY
+        return max(delay, 0.0)

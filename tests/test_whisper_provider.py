@@ -1,5 +1,6 @@
 """Tests for the provider definitions."""
 
+import pytest
 from homeassistant.const import CONF_API_KEY
 
 from custom_components.openai_whisper_cloud.const import (
@@ -89,11 +90,12 @@ def test_custom_provider_file_field() -> None:
 
 
 def test_get_provider_known_and_unknown() -> None:
-    """Known keys resolve; unknown keys fall back to OpenAI."""
+    """Known keys resolve; unknown keys are rejected instead of using OpenAI."""
     assert get_provider("openai").name == "OpenAI"
     assert get_provider("groqcloud").name == "GroqCloud"
     assert get_provider("xiaomimimo").name == "Xiaomi MiMo"
-    assert get_provider("does-not-exist").key == "openai"
+    with pytest.raises(KeyError, match="does-not-exist"):
+        get_provider("does-not-exist")
 
 
 def test_get_model_exact_match() -> None:
@@ -103,9 +105,10 @@ def test_get_model_exact_match() -> None:
 
 
 def test_get_model_fallbacks() -> None:
-    """Unknown models fall back to the first model, then to whisper-1."""
+    """Unknown models fall back to the provider default, then to whisper-1."""
     provider = get_provider("groqcloud")
-    assert provider.get_model("not-a-model").name == "whisper-large-v3"
+    assert provider.get_model("not-a-model").name == "whisper-large-v3-turbo"
+    assert provider.get_model(None).name == "whisper-large-v3-turbo"
     empty = WhisperProvider(key="x", name="X")
     assert empty.get_model(None).name == "whisper-1"
     # no known models: the requested name is kept (custom free-text models)
@@ -144,7 +147,7 @@ def test_openai_provider_models() -> None:
         "gpt-4o-mini-transcribe",
         "gpt-transcribe",
     ]
-    assert provider.default_model == "gpt-4o-mini-transcribe"
+    assert provider.default_model == "gpt-transcribe"
     gpt_transcribe = provider.get_model("gpt-transcribe")
     assert gpt_transcribe.language_parameter is LanguageParameter.LANGUAGE_LIST
     assert gpt_transcribe.supports_regional_language_codes is True
@@ -158,11 +161,18 @@ def test_openai_provider_models() -> None:
     assert provider.max_audio_bytes == MAX_AUDIO_SIZE_BYTES
 
 
+def test_mistral_provider_capabilities() -> None:
+    """Mistral uses its native response format rather than OpenAI's override."""
+    provider = get_provider("mistral")
+    assert provider.supports_prompt is True
+    assert provider.supports_response_format is False
+
+
 def test_cohere_provider_capabilities() -> None:
     """Cohere uses the v2 API and declares its required language contract."""
     provider = get_provider("cohere")
     assert provider.transcription_path == "/v2/audio/transcriptions"
-    assert provider.supports_temperature is False
+    assert provider.supports_temperature is True
     assert provider.supports_prompt is False
     assert provider.supports_response_format is False
     assert provider.supports_streaming is False

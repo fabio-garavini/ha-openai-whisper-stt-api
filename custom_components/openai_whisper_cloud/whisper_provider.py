@@ -92,12 +92,14 @@ class WhisperProvider:
         return f"{self.base_url.rstrip('/')}{self.transcription_path}"
 
     def get_model(self, name: str | None) -> WhisperModel:
-        """Return the model matching name, falling back gracefully."""
+        """Return the model matching name, falling back to the provider default."""
         for model in self.models:
             if model.name == name:
                 return model
         if self.models:
-            return self.models[0]
+            return next(
+                model for model in self.models if model.name == self.default_model
+            )
         return WhisperModel(name or "whisper-1")
 
 
@@ -149,8 +151,8 @@ def custom_provider(
 
 
 def get_provider(key: str) -> WhisperProvider:
-    """Return a provider by key, falling back to OpenAI for unknown keys."""
-    return PROVIDERS.get(key, PROVIDERS["openai"])
+    """Return a provider by key, raising ``KeyError`` for unknown keys."""
+    return PROVIDERS[key]
 
 
 # Cohere Transcribe requires one of these ISO-639-1 languages and does not
@@ -203,7 +205,7 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
                     supports_regional_language_codes=True,
                 ),
             ),
-            default_model="gpt-4o-mini-transcribe",
+            default_model="gpt-transcribe",
         ),
         WhisperProvider(
             key="groqcloud",
@@ -226,6 +228,7 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
                 ),
             ),
             default_model="voxtral-mini-latest",
+            supports_response_format=False,
         ),
         WhisperProvider(
             key="cohere",
@@ -239,7 +242,7 @@ PROVIDERS: Final[dict[str, WhisperProvider]] = {
             ),
             default_model="cohere-transcribe-03-2026",
             transcription_path="/v2/audio/transcriptions",
-            supports_temperature=False,
+            supports_temperature=True,
             supports_prompt=False,
             supports_response_format=False,
             supports_streaming=False,

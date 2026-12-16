@@ -26,7 +26,7 @@ async def test_diagnostics_redacts_api_key(hass: Any) -> None:
         data={
             CONF_PROVIDER_TYPE: "custom",
             CONF_NAME: "Local",
-            CONF_BASE_URL: "http://127.0.0.1:8000",
+            CONF_BASE_URL: "https://user:url-password@example.test/v1?token=url-secret#fragment-secret",
             CONF_API_KEY: "super-secret",
         },
         options={CONF_MODEL: "whisper-1", "temperature": 0.0, "prompt": "hello"},
@@ -36,12 +36,20 @@ async def test_diagnostics_redacts_api_key(hass: Any) -> None:
 
     data = diagnostics["entry"]["data"]
     assert data[CONF_API_KEY] == "**REDACTED**"
-    assert data[CONF_BASE_URL] == "http://127.0.0.1:8000"
+    assert data[CONF_BASE_URL] == "**REDACTED**"
     assert data[CONF_NAME] == "Local"
     assert diagnostics["entry"]["options"] == {
         CONF_MODEL: "whisper-1",
         "temperature": 0.0,
         "prompt": "hello",
     }
-    # nothing unexpected leaks
-    assert "super-secret" not in str(diagnostics)
+    # neither API credentials nor URL userinfo/query/fragment secrets leak
+    serialized = str(diagnostics)
+    for secret in (
+        "super-secret",
+        "user",
+        "url-password",
+        "url-secret",
+        "fragment-secret",
+    ):
+        assert secret not in serialized

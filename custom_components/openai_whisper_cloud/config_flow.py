@@ -169,6 +169,14 @@ async def validate_builtin_provider(
         raise CannotConnect from err
 
 
+def _loggable_url(url: str) -> str:
+    """Remove credentials and sensitive URL components before logging."""
+    parts = urlsplit(url)
+    return urlunsplit(
+        parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="")
+    )
+
+
 async def validate_custom_provider(
     hass: HomeAssistant, base_url: str, api_key: str
 ) -> None:
@@ -200,7 +208,9 @@ async def validate_custom_provider(
             ) as response:
                 reachable = True
                 _LOGGER.debug(
-                    "Custom endpoint check on %s returned %d", url, response.status
+                    "Custom endpoint check on %s returned %d",
+                    _loggable_url(url),
+                    response.status,
                 )
                 if response.status == 401:
                     raise InvalidAPIKey
@@ -208,7 +218,11 @@ async def validate_custom_provider(
                     # Endpoint answered; accept it without further strictness.
                     return
         except (TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.debug("Connection test to %s failed: %s", url, err)
+            _LOGGER.debug(
+                "Connection test to %s failed: %s",
+                _loggable_url(url),
+                type(err).__name__,
+            )
 
     if not reachable:
         raise CannotConnect

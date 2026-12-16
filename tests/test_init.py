@@ -46,6 +46,7 @@ async def test_current_format_entry_only_bumps_version(hass: Any) -> None:
     assert entry.version == CONFIG_VERSION
     assert entry.minor_version == CONFIG_MINOR_VERSION
     assert entry.state is ConfigEntryState.LOADED
+    assert entry.options[CONF_MODEL] == "whisper-1"
     assert hass.states.get("stt.n") is not None
 
 
@@ -58,6 +59,32 @@ async def test_newer_version_cannot_be_downgraded(hass: Any) -> None:
     )
     await setup_legacy_entry(hass, entry)
     assert entry.state is ConfigEntryState.MIGRATION_ERROR
+
+
+async def test_newer_minor_version_is_left_untouched(hass: Any) -> None:
+    """A newer minor version is not downgraded to the supported version."""
+    from custom_components.openai_whisper_cloud import async_migrate_entry
+
+    data = {CONF_PROVIDER_TYPE: "openai", CONF_NAME: "N", CONF_API_KEY: "k"}
+    options = {CONF_MODEL: "whisper-1"}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=CONFIG_VERSION,
+        minor_version=CONFIG_MINOR_VERSION + 1,
+        data=data,
+        options=options,
+    )
+    entry.add_to_hass(hass)
+
+    assert await async_migrate_entry(hass, entry) is True
+    assert entry.version == CONFIG_VERSION
+    assert entry.minor_version == CONFIG_MINOR_VERSION + 1
+    assert entry.data == data
+    assert entry.options == options
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
 
 
 @pytest.mark.parametrize(
@@ -94,6 +121,19 @@ async def test_migrate_legacy_source_index(
     assert CONF_STREAMING not in entry.options
 
 
+async def test_migrate_legacy_named_model_is_preserved(hass: Any) -> None:
+    """A legacy entry already storing a model name keeps that model."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=1,
+        data={"source": 0, CONF_NAME: "Legacy", CONF_API_KEY: "k"},
+        options={CONF_MODEL: "gpt-4o-transcribe"},
+    )
+    await setup_legacy_entry(hass, entry)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.options[CONF_MODEL] == "gpt-4o-transcribe"
+
+
 async def test_migrate_legacy_model_index_out_of_range(hass: Any) -> None:
     """An out-of-range model index resolves to the provider default."""
     entry = MockConfigEntry(
@@ -104,7 +144,7 @@ async def test_migrate_legacy_model_index_out_of_range(hass: Any) -> None:
     )
     await setup_legacy_entry(hass, entry)
     assert entry.data[CONF_PROVIDER_TYPE] == "openai"
-    assert entry.options[CONF_MODEL] == "gpt-4o-mini-transcribe"
+    assert entry.options[CONF_MODEL] == "gpt-transcribe"
 
 
 async def test_migrate_legacy_custom_provider(hass: Any) -> None:

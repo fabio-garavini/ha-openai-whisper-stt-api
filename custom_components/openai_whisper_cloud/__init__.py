@@ -64,8 +64,13 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     if CONF_PROVIDER_TYPE in entry.data:
-        # Already in the current format; only downgrade from a future version
-        # is unsupported.
+        # Newer minor versions are backward-compatible and must remain intact.
+        if (
+            entry.version == CONFIG_VERSION
+            and entry.minor_version > CONFIG_MINOR_VERSION
+        ):
+            return True
+        # Only downgrades from a future major version are unsupported.
         if entry.version > CONFIG_VERSION:
             _LOGGER.error(
                 "Config entry %s was created with a newer version of the integration and cannot be downgraded",

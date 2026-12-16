@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -43,16 +45,29 @@ def make_client(
     *,
     streaming: bool = True,
     temperature: float = 0.0,
+    api_key: str = "secret",
 ) -> WhisperTranscriptionClient:
     """Create a client bound to the patched aiohttp session."""
     return WhisperTranscriptionClient(
         hass,
         provider,
-        api_key="secret",
+        api_key=api_key,
         model_name=provider.default_model,
         temperature=temperature,
         streaming=streaming,
     )
+
+
+def add_response_header(server: Any, name: str, value: str) -> None:
+    """Add a header to every response from a scripted transcription server."""
+    original_respond = server._respond
+
+    async def respond_with_header(request: Any, record: Any) -> Any:
+        response = await original_respond(request, record)
+        response.headers[name] = value
+        return response
+
+    server._respond = respond_with_header
 
 
 async def fast_stream(chunks: int = 3, chunk: bytes = PCM_CHUNK) -> Any:
@@ -136,6 +151,11 @@ def test_missing_multipart_field_by_message() -> None:
         '{"detail":[{"loc":["body","data"],"type":"value_error","msg":"is required"}]}'
     )
     assert missing_multipart_field(body) == "data"
+    multiple_errors = (
+        '{"detail":[{"loc":["body","task"],"type":"value_error","msg":"bad"},'
+        '{"loc":["body","audio_file"],"type":"value_error.missing"}]}'
+    )
+    assert missing_multipart_field(multiple_errors) == "audio_file"
 
 
 def test_missing_multipart_field_negative_cases() -> None:
@@ -167,24 +187,51 @@ def test_missing_multipart_field_negative_cases() -> None:
         )
         is None
     )
+    for field in ("task", "language", "model", "arbitrary"):
+        assert (
+            missing_multipart_field(
+                '{"detail":[{"loc":["body","'
+                + field
+                + '"],"type":"value_error.missing"}]}'
+            )
+            is None
+        )
+
+
+def test_sanitize_url_removes_private_components() -> None:
+    """Only the scheme, host, port, and path are suitable for debug logs."""
+    assert (
+        client_mod.sanitize_url(
+            "https://user:password@example.com:8443/v1/asr"
+            "?api_key=secret-query#secret-fragment"
+        )
+        == "https://example.com:8443/v1/asr"
+    )
 
 
 def test_retry_delay_parsing() -> None:
-    """Retry-After is honored and clamped; garbage falls back to default."""
+    """Numeric and HTTP-date Retry-After values are never clamped early."""
     from unittest.mock import MagicMock
 
     response = MagicMock()
     response.headers = {"Retry-After": "0.2"}
     assert WhisperTranscriptionClient._retry_delay(response) == pytest.approx(0.2)
     response.headers = {"Retry-After": "99"}
-    assert (
-        WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY_MAX
-    )
+    assert WhisperTranscriptionClient._retry_delay(response) == 99
     response.headers = {"Retry-After": "-5"}
     assert WhisperTranscriptionClient._retry_delay(response) == 0.0
+    now = datetime(2015, 10, 21, 7, 27, 58, tzinfo=timezone.utc)
     response.headers = {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
-    assert WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY
-    for value in ("nan", "inf", "-inf"):
+    assert WhisperTranscriptionClient._retry_delay(response, now=now) == pytest.approx(
+        2.0
+    )
+    response.headers = {"Retry-After": "Wed, 21 Oct 2015 07:27:00 GMT"}
+    assert WhisperTranscriptionClient._retry_delay(response, now=now) == 0.0
+    response.headers = {"Retry-After": "Wed, 21 Oct 2015 07:28:00"}
+    assert WhisperTranscriptionClient._retry_delay(response, now=now) == pytest.approx(
+        2.0
+    )
+    for value in ("nan", "inf", "-inf", "not a date"):
         response.headers = {"Retry-After": value}
         assert (
             WhisperTranscriptionClient._retry_delay(response) == client_mod.RETRY_DELAY
@@ -348,6 +395,110 @@ async def test_transcribe_json_string_response(
     assert text == "hello world"
 
 
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/json", '{"text": "truncated'),
+        ("text/html", "<html><body>Sign in</body></html>"),
+    ],
+)
+async def test_transcribe_respects_response_content_type(
+    hass: Any,
+    transcription_server_factory: Any,
+    content_type: str,
+    body: str,
+) -> None:
+    """Malformed JSON and successful HTML pages are operational failures."""
+    server = await transcription_server_factory([(200, body)])
+    original_respond = server._respond
+
+    async def respond_with_content_type(request: Any, record: Any) -> Any:
+        response = await original_respond(request, record)
+        response.content_type = content_type
+        return response
+
+    server._respond = respond_with_content_type
+    client = make_client(hass, openai_style(server.url), streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        is None
+    )
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "expected"),
+    [
+        ("text/plain", b"plain transcript", "plain transcript"),
+        ("application/vnd.example+json", b'{"text":"vendor"}', "vendor"),
+    ],
+)
+async def test_transcribe_response_without_charset_uses_utf8(
+    hass: Any,
+    transcription_server_factory: Any,
+    content_type: str | None,
+    body: bytes,
+    expected: str,
+) -> None:
+    """Streaming-style body reads do not require a declared response charset."""
+    from aiohttp import web
+
+    server = await transcription_server_factory([(200, None)])
+
+    async def response_without_charset(request: Any, record: Any) -> web.Response:
+        server.requests.append(record)
+        return web.Response(status=200, body=body, content_type=content_type)
+
+    server._respond = response_without_charset
+    client = make_client(hass, openai_style(server.url), streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == expected
+    )
+
+
+async def test_parse_response_without_content_type_or_charset(hass: Any) -> None:
+    """A header-less JSON response is decoded as UTF-8 without get_encoding()."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=False)
+    response = MagicMock(
+        headers={}, charset=None, content_length=len(b'{"text":"hello"}')
+    )
+    response.content.read = AsyncMock(side_effect=[b'{"text":"hello"}', b""])
+
+    assert await client._parse_response(response) == "hello"
+
+
+async def test_parse_response_with_invalid_charset_falls_back_to_utf8(
+    hass: Any,
+) -> None:
+    """An unknown response codec does not escape transcription or leak errors."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=False)
+    response = MagicMock(
+        headers={"Content-Type": "application/json; charset=not-a-codec"},
+        charset="not-a-codec",
+        content_length=len(b'{"text":"hello"}'),
+    )
+    response.content.read = AsyncMock(side_effect=[b'{"text":"hello"}', b""])
+
+    assert await client._parse_response(response) == "hello"
+
+
 async def test_transcribe_dict_without_text_fails(
     hass: Any,
     transcription_server_factory: Any,
@@ -378,7 +529,6 @@ async def test_transcribe_dict_without_text_fails(
     [
         {"text": None},
         {"text": {"unexpected": "object"}},
-        {"text": "   "},
         [],
         "null",
     ],
@@ -388,7 +538,7 @@ async def test_transcribe_invalid_or_blank_text_values(
     transcription_server_factory: Any,
     payload: Any,
 ) -> None:
-    """Null, structured, and whitespace-only text is not a transcription."""
+    """Null and structured JSON values are not transcriptions."""
     server = await transcription_server_factory([(200, payload)])
     client = make_client(hass, openai_style(server.url), streaming=False)
     assert (
@@ -422,6 +572,62 @@ async def test_transcribe_error_status(
         is None
     )
     assert "status 400" in caplog.text
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_response_bodies_are_bounded_without_content_length(
+    hass: Any,
+    transcription_server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+) -> None:
+    """Chunked success and error bodies are rejected once they cross the cap."""
+    from aiohttp import web
+
+    server = await transcription_server_factory([(status, "ignored")])
+    monkeypatch.setattr(client_mod, "MAX_RESPONSE_BODY_BYTES", 16)
+
+    async def oversized_response(request: Any, record: Any) -> web.StreamResponse:
+        server.requests.append(record)
+        content_type = "application/json" if status == 200 else "text/plain"
+        response = web.StreamResponse(
+            status=status, headers={"Content-Type": content_type}
+        )
+        await response.prepare(request)
+        body = b'{"text":"' + b"x" * 128 + b'"}' if status == 200 else b"x" * 128
+        await response.write(body)
+        await response.write_eof()
+        return response
+
+    server._respond = oversized_response
+    client = make_client(hass, openai_style(server.url), streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        is None
+    )
+    assert len(server.requests) == 1
+    assert "ResponseTooLargeError" in caplog.text
+
+
+async def test_response_body_rejected_from_content_length(hass: Any) -> None:
+    """A declared oversized body is rejected before reading any content."""
+    from unittest.mock import MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=False)
+    response = MagicMock(content_length=client_mod.MAX_RESPONSE_BODY_BYTES + 1)
+
+    with pytest.raises(client_mod.ResponseTooLargeError):
+        await client._read_response_body(response)
+
+    response.release.assert_called_once_with()
+    response.content.read.assert_not_called()
 
 
 async def test_transcribe_network_error(
@@ -488,8 +694,11 @@ async def test_retry_releases_response_before_next_request(hass: Any) -> None:
             new=AsyncMock(),
         ),
     ):
-        response = await client._post_with_retries(b"wav", language=None, prompt="")
+        response, error_body = await client._post_with_retries(
+            b"wav", language=None, prompt=""
+        )
     assert response is second
+    assert error_body is None
     first.release.assert_called_once_with()
 
 
@@ -535,6 +744,129 @@ async def test_retry_on_rate_limit_honored_only_once(
     assert len(server.requests) == 2
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_retry_after_is_not_shortened(
+    hass: Any,
+    transcription_server_factory: Any,
+    streaming: bool,
+) -> None:
+    """Buffered retries and streamed fallbacks await the full numeric delay."""
+    from unittest.mock import AsyncMock, patch
+
+    server = await transcription_server_factory([(503, "slow"), (200, None)])
+    add_response_header(server, "Retry-After", "0.2")
+    client = make_client(hass, openai_style(server.url), streaming=streaming)
+    with patch(
+        "custom_components.openai_whisper_cloud.client.asyncio.sleep",
+        new=AsyncMock(),
+    ) as sleep:
+        assert (
+            await client.transcribe(
+                language=None,
+                prompt="",
+                channels=1,
+                sample_rate=16000,
+                stream=fast_stream(),
+            )
+            == TEST_TRANSCRIPTION
+        )
+    sleep.assert_awaited_once_with(0.2)
+    assert len(server.requests) == 2
+
+
+async def test_streamed_expired_retry_after_falls_back_without_sleep(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """An expired server retry time permits an immediate buffered fallback."""
+    from unittest.mock import AsyncMock, patch
+
+    server = await transcription_server_factory([(503, "slow"), (200, None)])
+    add_response_header(server, "Retry-After", "-1")
+    client = make_client(hass, openai_style(server.url), streaming=True)
+    with patch(
+        "custom_components.openai_whisper_cloud.client.asyncio.sleep",
+        new=AsyncMock(),
+    ) as sleep:
+        assert (
+            await client.transcribe(
+                language=None,
+                prompt="",
+                channels=1,
+                sample_rate=16000,
+                stream=fast_stream(),
+            )
+            == TEST_TRANSCRIPTION
+        )
+    sleep.assert_not_awaited()
+    assert len(server.requests) == 2
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_retry_after_beyond_latency_budget_skips_retry(
+    hass: Any,
+    transcription_server_factory: Any,
+    streaming: bool,
+) -> None:
+    """A long server delay fails promptly instead of sleeping or retrying early."""
+    from unittest.mock import AsyncMock, patch
+
+    server = await transcription_server_factory([(503, "slow")])
+    add_response_header(server, "Retry-After", "60")
+    client = make_client(hass, openai_style(server.url), streaming=streaming)
+    with patch(
+        "custom_components.openai_whisper_cloud.client.asyncio.sleep",
+        new=AsyncMock(),
+    ) as sleep:
+        assert (
+            await client.transcribe(
+                language=None,
+                prompt="",
+                channels=1,
+                sample_rate=16000,
+                stream=fast_stream(),
+            )
+            is None
+        )
+    sleep.assert_not_awaited()
+    assert len(server.requests) == 1
+    assert client.streaming_enabled is streaming
+
+
+async def test_early_over_budget_retry_does_not_wait_for_microphone(
+    hass: Any,
+) -> None:
+    """An over-budget early response cancels capture instead of waiting for EOF."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=True)
+    client._session.post = AsyncMock(
+        return_value=MagicMock(status=503, headers={"Retry-After": "60"})
+    )
+    client._read_response_body = AsyncMock(return_value="slow")
+    client._transcribe_buffered = AsyncMock()
+
+    async def open_microphone() -> Any:
+        yield PCM_CHUNK
+        await asyncio.sleep(60)
+        yield PCM_CHUNK
+
+    assert (
+        await asyncio.wait_for(
+            client.transcribe(
+                language=None,
+                prompt="",
+                channels=1,
+                sample_rate=16000,
+                stream=open_microphone(),
+            ),
+            timeout=0.2,
+        )
+        is None
+    )
+    client._transcribe_buffered.assert_not_awaited()
+
+
 async def test_422_field_learning_buffered(
     hass: Any,
     transcription_server_factory: Any,
@@ -563,6 +895,7 @@ async def test_422_field_learning_buffered(
 async def test_422_without_hint_not_retried(
     hass: Any,
     transcription_server_factory: Any,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A 422 without a learnable field name fails immediately."""
     server = await transcription_server_factory([(422, {"error": "unparsable"})])
@@ -578,14 +911,15 @@ async def test_422_without_hint_not_retried(
         is None
     )
     assert len(server.requests) == 1
+    assert "unparsable" in caplog.text
 
 
-async def test_empty_transcription_fails(
+async def test_422_non_file_field_is_not_learned(
     hass: Any,
     transcription_server_factory: Any,
 ) -> None:
-    """An empty transcription is an error."""
-    server = await transcription_server_factory([(200, {"text": ""})])
+    """A missing task/model/language field cannot replace the audio field."""
+    server = await transcription_server_factory([(422, "task")])
     client = make_client(hass, openai_style(server.url), streaming=False)
     assert (
         await client.transcribe(
@@ -597,6 +931,37 @@ async def test_empty_transcription_fails(
         )
         is None
     )
+    assert client._file_field == "file"
+    assert len(server.requests) == 1
+    client._learn_file_field("task")
+    client._learn_file_field("file")
+    assert client._file_field == "file"
+
+
+async def test_empty_transcription_succeeds(
+    hass: Any,
+    transcription_server_factory: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A valid empty transcription is success and does not log an error."""
+    server = await transcription_server_factory([(200, {"text": "  "})])
+    client = make_client(hass, openai_style(server.url), streaming=False)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == ""
+    )
+    assert len(server.requests) == 1
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == client_mod.__name__ and record.levelno >= logging.ERROR
+    ]
 
 
 async def test_capability_flags_shape_form(
@@ -632,6 +997,34 @@ async def test_capability_flags_shape_form(
     assert req["fields"] == {"model": "m", "language": "zh-hans"}
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_mistral_native_request_shape(
+    hass: Any,
+    transcription_server_factory: Any,
+    streaming: bool,
+) -> None:
+    """Mistral receives repeated bias fields and its native response defaults."""
+    import dataclasses
+
+    server = await transcription_server_factory([(200, None)])
+    provider = dataclasses.replace(get_provider("mistral"), base_url=server.url)
+    client = make_client(hass, provider, streaming=streaming)
+    assert (
+        await client.transcribe(
+            language="en",
+            prompt="kitchen, garage",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    fields = server.requests[0]["fields"]
+    assert fields["context_bias"] == ["kitchen", "garage"]
+    assert "prompt" not in fields
+    assert "response_format" not in fields
+
+
 async def test_required_language_missing_fails_without_request(
     hass: Any,
     transcription_server_factory: Any,
@@ -658,6 +1051,146 @@ async def test_required_language_missing_fails_without_request(
 # ---------------------------------------------------------------------------
 # streaming path
 # ---------------------------------------------------------------------------
+
+
+async def test_streamed_response_before_upload_completes(hass: Any) -> None:
+    """An early response starts its own bounded response phase."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=True)
+    client._session.post = AsyncMock(return_value=MagicMock(status=200))
+    client._parse_response = AsyncMock(return_value="early response")
+
+    async def pending_stream() -> Any:
+        await asyncio.sleep(60)
+        yield PCM_CHUNK
+
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=pending_stream(),
+        )
+        == "early response"
+    )
+
+
+async def test_early_streamed_error_preserves_audio_for_buffered_fallback(
+    hass: Any,
+) -> None:
+    """Closing an early response's writer cannot stop microphone capture."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=True)
+
+    async def reject_after_first_chunk(*args: Any, **kwargs: Any) -> Any:
+        body = kwargs["data"]
+        await anext(body)
+        assert await anext(body) == PCM_CHUNK
+        await body.aclose()
+        return MagicMock(status=400, headers={})
+
+    client._session.post = AsyncMock(side_effect=reject_after_first_chunk)
+    client._read_response_body = AsyncMock(return_value="early rejection")
+    buffered_audio: list[bytes] = []
+
+    async def buffered(chunks: list[bytes], **kwargs: Any) -> str:
+        buffered_audio.append(b"".join(chunks))
+        return TEST_TRANSCRIPTION
+
+    client._transcribe_buffered = AsyncMock(side_effect=buffered)
+
+    async def delayed_stream() -> Any:
+        for _ in range(3):
+            yield PCM_CHUNK
+            await asyncio.sleep(0.01)
+
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=delayed_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    assert buffered_audio == [PCM_CHUNK * 3]
+
+
+async def test_streamed_cancellation_cleans_up_pending_request(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """Cancelling transcription also cancels the pending HTTP request."""
+    server = await transcription_server_factory([(200, None)])
+    client = make_client(hass, openai_style(server.url), streaming=True)
+
+    async def pending_stream() -> Any:
+        await asyncio.sleep(60)
+        yield PCM_CHUNK
+
+    task = asyncio.create_task(
+        client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=pending_stream(),
+        )
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("response_assigned", [False, True])
+async def test_streamed_cancellation_releases_completed_response(
+    hass: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    response_assigned: bool,
+) -> None:
+    """Cancellation after response completion still releases the response."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = make_client(hass, openai_style("http://127.0.0.1:1"), streaming=True)
+    response = MagicMock(status=200)
+    client._session.post = AsyncMock(return_value=response)
+    real_wait = asyncio.wait
+
+    class AsyncioProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+        async def wait(self, *args: Any, **kwargs: Any) -> Any:
+            done, pending = await real_wait(*args, **kwargs)
+            if not response_assigned:
+                done = set()
+            asyncio.current_task().cancel()
+            return done, pending
+
+    monkeypatch.setattr(client_mod, "asyncio", AsyncioProxy())
+
+    async def pending_stream() -> Any:
+        await asyncio.sleep(60)
+        yield PCM_CHUNK
+
+    task = asyncio.create_task(
+        client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=pending_stream(),
+        )
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    response.release.assert_called_once_with()
 
 
 async def test_streamed_upload_overlaps_capture(
@@ -688,6 +1221,34 @@ async def test_streamed_upload_overlaps_capture(
     assert req["audio_arrivals"][2] < yield_times[-1]
 
 
+async def test_streamed_empty_transcription_makes_exactly_one_request(
+    hass: Any,
+    transcription_server_factory: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty streamed transcript neither falls back nor logs an error."""
+    server = await transcription_server_factory([(200, {"text": ""})])
+    client = make_client(hass, openai_style(server.url), streaming=True)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == ""
+    )
+    assert len(server.requests) == 1
+    assert server.requests[0]["chunked"] is True
+    assert client.streaming_enabled is True
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == client_mod.__name__ and record.levelno >= logging.ERROR
+    ]
+
+
 async def test_streamed_rejected_falls_back_and_latches(
     hass: Any,
     transcription_server_factory: Any,
@@ -702,6 +1263,7 @@ async def test_streamed_rejected_falls_back_and_latches(
         ]
     )
     client = make_client(hass, openai_style(server.url), streaming=True)
+    assert client.streaming_enabled is True
     assert (
         await client.transcribe(
             language=None,
@@ -717,7 +1279,9 @@ async def test_streamed_rejected_falls_back_and_latches(
     assert server.requests[0]["chunked"] is True
     assert server.requests[1]["chunked"] is False
     assert client._streaming_supported is False
+    assert client.streaming_enabled is False
     assert "using buffered uploads from now on" in caplog.text
+    client._disable_streaming()  # repeated fallback does not log or change state
     # subsequent requests skip the doomed streamed attempt entirely
     assert (
         await client.transcribe(
@@ -752,6 +1316,33 @@ async def test_streamed_failure_without_latch_when_both_fail(
     )
     assert client._streaming_supported is None
     assert len(server.requests) == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
+async def test_streamed_transient_or_auth_failure_does_not_latch(
+    hass: Any,
+    transcription_server_factory: Any,
+    fast_retries: Any,
+    status: int,
+) -> None:
+    """Auth, throttling, and 5xx fallbacks leave streaming enabled."""
+    server = await transcription_server_factory(
+        [lambda record: (status, "temporary") if record["chunked"] else (200, None)]
+    )
+    client = make_client(hass, openai_style(server.url), streaming=True)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    assert len(server.requests) == 2
+    assert client._streaming_supported is None
+    assert client.streaming_enabled is True
 
 
 async def test_streamed_422_learns_field_and_retries_streamed(
@@ -851,6 +1442,44 @@ async def test_streamed_network_failure_drains_and_retries_buffered(
     assert server.requests[1]["audio"][44:] == PCM_CHUNK * 3
 
 
+async def test_streamed_debug_log_sanitizes_custom_url(
+    hass: Any,
+    transcription_server_factory: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Debug logs omit custom URL userinfo, query strings, and fragments."""
+    caplog.set_level(logging.DEBUG, logger=client_mod.__name__)
+    server = await transcription_server_factory([(200, None)])
+    private_url = (
+        server.url.replace("http://", "http://user:password@")
+        + "/v1/audio/transcriptions?api_key=secret-query#secret-fragment"
+    )
+    client = make_client(hass, openai_style(private_url), streaming=True, api_key="")
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=fast_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    messages = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == client_mod.__name__
+    )
+    assert f"Streaming audio to {server.url}/v1/audio/transcriptions" in messages
+    for private_value in (
+        "user:password",
+        "api_key",
+        "secret-query",
+        "secret-fragment",
+    ):
+        assert private_value not in messages
+
+
 async def test_streaming_disabled_by_provider_capability(
     hass: Any,
     transcription_server_factory: Any,
@@ -867,6 +1496,7 @@ async def test_streaming_disabled_by_provider_capability(
     )
     client = make_client(hass, provider, streaming=True)
     assert client._streaming_enabled() is False
+    assert client.streaming_enabled is False
 
 
 # ---------------------------------------------------------------------------

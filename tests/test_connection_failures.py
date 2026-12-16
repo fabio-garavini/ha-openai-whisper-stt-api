@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -126,3 +127,37 @@ async def test_streamed_response_cut_mid_body(
         == TEST_TRANSCRIPTION
     )
     assert len(server.requests) == 2
+
+
+async def test_streamed_response_deadline_excludes_audio_capture(
+    hass: Any,
+    transcription_server_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Long capture is allowed, but post-capture processing has a hard deadline."""
+    import custom_components.openai_whisper_cloud.client as client_mod
+
+    async def slow_stream() -> Any:
+        for _ in range(2):
+            await asyncio.sleep(0.03)
+            yield PCM_CHUNK
+
+    server = await transcription_server_factory([(200, None)])
+    server.delay = 0.05
+    monkeypatch.setattr(client_mod, "TRANSCRIPTION_TIMEOUT", 0.02)
+    client = await make_client(hass, server.url, streaming=True)
+    assert (
+        await client.transcribe(
+            language=None,
+            prompt="",
+            channels=1,
+            sample_rate=16000,
+            stream=slow_stream(),
+        )
+        == TEST_TRANSCRIPTION
+    )
+    # The streamed response exceeded the post-capture deadline, so the complete
+    # recording was retried buffered. The capture itself was not cut off.
+    assert len(server.requests) == 2
+    assert server.requests[0]["audio"][44:] == PCM_CHUNK * 2
+    assert server.requests[1]["audio"][44:] == PCM_CHUNK * 2

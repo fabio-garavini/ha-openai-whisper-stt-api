@@ -205,6 +205,16 @@ async def test_validate_builtin_provider_without_key(
 # ---------------------------------------------------------------------------
 
 
+def test_loggable_url_removes_credentials_and_sensitive_components() -> None:
+    """Custom endpoint logs cannot disclose userinfo, queries, or fragments."""
+    from custom_components.openai_whisper_cloud.config_flow import _loggable_url
+
+    assert (
+        _loggable_url("https://user:password@example.test/v1?token=secret#fragment")
+        == "https://example.test/v1"
+    )
+
+
 async def test_validate_custom_provider_accepts_models_endpoint(
     hass: Any, transcription_server_factory: Any
 ) -> None:
@@ -323,6 +333,7 @@ async def test_builtin_schema_hides_unsupported_options(hass: Any) -> None:
         "name",
         "api_key",
         "model",
+        "temperature",
     }
     assert schema_fields(
         {"data_schema": _builtin_schema(get_provider("xiaomimimo"), True)}
@@ -795,7 +806,7 @@ async def test_options_flow_restricted_provider(hass: Any) -> None:
 
 
 async def test_options_flow_cohere_provider(hass: Any) -> None:
-    """Cohere entries only offer the model."""
+    """Cohere entries offer the model and temperature."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         version=2,
@@ -805,7 +816,7 @@ async def test_options_flow_cohere_provider(hass: Any) -> None:
     )
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert schema_fields(result) == {"model"}
+    assert schema_fields(result) == {"model", "temperature"}
 
 
 async def test_reconfigure_custom_invalid_url(hass: Any) -> None:

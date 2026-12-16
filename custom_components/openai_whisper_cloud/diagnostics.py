@@ -9,13 +9,15 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
 
-TO_REDACT: frozenset[str] = frozenset({CONF_API_KEY})
+from .const import CONF_BASE_URL
+
+TO_REDACT: frozenset[str] = frozenset({CONF_API_KEY, CONF_BASE_URL})
 
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
-    """Return diagnostics for a config entry, with the API key redacted."""
+    """Return diagnostics without API keys or credential-bearing endpoint URLs."""
     return {
         "entry": {
             "data": async_redact_data(dict(entry.data), TO_REDACT),

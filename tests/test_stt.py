@@ -183,16 +183,27 @@ async def test_assist_prompt_variables_before_homeassistant_setup(hass: Any) -> 
 async def test_assist_prompt_variables(hass: Any) -> None:
     """Exposed entity names and registry aliases are collected for Assist."""
     light_entity_id, _ = await setup_assist_exposure(hass)
+    registry = er.async_get(hass)
+    kitchen = registry.async_get_or_create("light", "test", "kitchen")
+    hass.states.async_set(
+        kitchen.entity_id, "on", {"friendly_name": "Living Room Light"}
+    )
+    async_expose_entity(hass, "conversation", kitchen.entity_id, True)
 
     variables = assist_prompt_variables(hass)
 
     assert variables[ASSIST_ENTITY_NAMES] == "Living Room Light, Lounge Lamp"
     assert variables[ASSIST_ENTITIES] == [
         {
+            "entity_id": kitchen.entity_id,
+            "domain": "light",
+            "names": ["Living Room Light"],
+        },
+        {
             "entity_id": light_entity_id,
             "domain": "light",
             "names": ["Living Room Light", "Lounge Lamp"],
-        }
+        },
     ]
 
 
@@ -232,7 +243,7 @@ def entity(
         "api_key": "k",
         "temperature": 0.0,
         "prompt": "",
-        "model_name": None,
+        "model_name": "whisper-1",
         "streaming": True,
         "name": "Whisper",
         "unique_id": "test-uid",
@@ -294,6 +305,7 @@ async def test_entity_attributes(hass: Any) -> None:
         "provider": "OpenAI",
         "model": "whisper-1",
         "streaming_upload": False,
+        "streaming_upload_configured": False,
     }
 
 
@@ -325,6 +337,76 @@ async def test_entity_transcribes(
     assert result.text == TEST_TRANSCRIPTION
     # the prompt template was rendered and sent with the request
     assert server.requests[0]["fields"]["prompt"] == "kitchen, garage"
+
+
+async def test_entity_empty_transcription_is_success(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """A valid empty transcription means no speech, not an error."""
+    from homeassistant.components.stt import SpeechResultState
+
+    server = await transcription_server_factory([(200, {"text": ""})])
+    test_entity = entity(hass, url=server.url)
+
+    result = await test_entity.async_process_audio_stream(
+        make_metadata(), fast_stream()
+    )
+
+    assert result.text == ""
+    assert result.result is SpeechResultState.SUCCESS
+    assert len(server.requests) == 1
+    assert server.requests[0]["chunked"] is True
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_code"),
+    [
+        ((400, "provider failure"), "stt-stream-failed"),
+        ((200, {"text": ""}), "stt-no-text-recognized"),
+    ],
+)
+async def test_assist_pipeline_distinguishes_failures_from_empty_success(
+    hass: Any,
+    transcription_server_factory: Any,
+    response: Any,
+    expected_code: str,
+) -> None:
+    """Assist reports operational failures differently from valid silence."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.assist_pipeline.audio_enhancer import (
+        EnhancedAudioChunk,
+    )
+    from homeassistant.components.assist_pipeline.default_pipeline import (
+        _DefaultPipelineProcessor,
+    )
+    from homeassistant.components.assist_pipeline.error import SpeechToTextError
+    from homeassistant.components.assist_pipeline.models import (
+        AudioSettings,
+        PipelineStage,
+    )
+
+    server = await transcription_server_factory([response])
+    test_entity = entity(hass, url=server.url)
+    host = SimpleNamespace(
+        end_stage=PipelineStage.STT,
+        intent_agent=None,
+        audio_settings=AudioSettings(is_vad_enabled=False),
+        process_event=lambda event: None,
+        start_debug_recording=lambda name: None,
+        capture_audio=lambda audio: None,
+    )
+    processor = _DefaultPipelineProcessor(host)
+    processor.stt_provider = test_entity
+
+    async def audio_stream() -> Any:
+        yield EnhancedAudioChunk(PCM_CHUNK, 0, None)
+
+    with pytest.raises(SpeechToTextError) as exc_info:
+        await processor.speech_to_text(make_metadata(), audio_stream())
+
+    assert exc_info.value.code == expected_code
 
 
 @pytest.mark.parametrize(
@@ -459,6 +541,28 @@ async def test_entity_client_is_cached(
     assert test_entity._get_client() is client
 
 
+async def test_streaming_attribute_tracks_automatic_fallback(
+    hass: Any,
+    transcription_server_factory: Any,
+) -> None:
+    """The entity distinguishes configured preference from effective streaming."""
+    server = await transcription_server_factory(
+        [
+            lambda record: (
+                (400, "chunked not allowed") if record["chunked"] else (200, None)
+            )
+        ]
+    )
+    test_entity = entity(hass, url=server.url, streaming=True)
+    assert test_entity.extra_state_attributes["streaming_upload"] is True
+    assert test_entity.extra_state_attributes["streaming_upload_configured"] is True
+
+    await test_entity.async_process_audio_stream(make_metadata(), fast_stream())
+
+    assert test_entity.extra_state_attributes["streaming_upload"] is False
+    assert test_entity.extra_state_attributes["streaming_upload_configured"] is True
+
+
 async def test_setup_entry_creates_entity(hass: Any) -> None:
     """Setting up the config entry registers the STT entity."""
     entry = MockConfigEntry(
@@ -522,6 +626,31 @@ async def test_setup_entry_custom_provider(hass: Any) -> None:
     assert get_provider("custom").multipart_file_field == "file"
 
 
+async def test_setup_entry_rejects_unknown_provider(hass: Any) -> None:
+    """An unknown provider cannot fall back to OpenAI with another provider's key."""
+    from homeassistant.exceptions import ConfigEntryError
+
+    from custom_components.openai_whisper_cloud.stt import async_setup_entry
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        minor_version=1,
+        data={
+            CONF_PROVIDER_TYPE: "provider-from-a-newer-release",
+            CONF_NAME: "Unknown",
+            CONF_API_KEY: "must-not-leak",
+        },
+        options={CONF_MODEL: "secret-model"},
+    )
+    added_entities = []
+
+    with pytest.raises(ConfigEntryError, match="Unknown transcription provider"):
+        await async_setup_entry(hass, entry, added_entities.extend)
+
+    assert added_entities == []
+
+
 async def test_registered_entity_writes_state(
     hass: Any,
     transcription_server_factory: Any,
@@ -555,15 +684,16 @@ async def test_registered_entity_writes_state(
     assert entity.entity_id == "stt.stateful_whisper"
 
     task = asyncio.create_task(
-        entity.async_process_audio_stream(make_metadata(), fast_stream())
+        entity.internal_async_process_audio_stream(make_metadata(), fast_stream())
     )
     await asyncio.sleep(0.05)
     state = hass.states.get(entity.entity_id)
     assert state.attributes["processing"] is True
     assert "T" in state.state  # last-processed timestamp
+    timestamp = state.state
 
     result = await task
     assert result.result is SpeechResultState.SUCCESS
     state = hass.states.get(entity.entity_id)
     assert state.attributes["processing"] is False
-    assert state.state != "unknown"
+    assert state.state == timestamp
